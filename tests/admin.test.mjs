@@ -111,6 +111,20 @@ test("the public logo route serves only the image picked, and emails load it fro
   assert.match(texts(await load(ctx)), /no longer in Media/);
 });
 
+test("new confirmations and samples show the store name when the chosen logo is deleted from Media", async () => {
+  const ctx = store();
+  valid(await click(ctx, "logo.use", "m-logo"));
+  ctx.mediaRows.delete("m-logo");
+  valid(await click(ctx, "sample"));
+  await deliver(ctx, [paid()]);
+  await plugin.hooks.cron.handler({ name: "store-emails" }, ctx);
+  assert.equal(ctx.sent.length, 2);
+  for (const email of ctx.sent) {
+    assert.doesNotMatch(email.html, /<img/);
+    assert.match(email.html, /font-weight:700;color:#2f5d3a">Camp Store<\/div>/);
+  }
+});
+
 test("emails show the picked logo, the button colour and the footer line", async () => {
   const ctx = store();
   await click(ctx, "logo.use", "m-logo");
