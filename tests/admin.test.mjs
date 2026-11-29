@@ -124,6 +124,27 @@ test("emails show the picked logo, the button colour and the footer line", async
   assert.match(email.text, /Thanks for shopping local\./);
 });
 
+test("the sample keeps the saved button colour but gives light colours readable text and a visible edge", async () => {
+  const ctx = store();
+  const samples = [
+    ["#2f5d3a", "#ffffff", false, "#2f5d3a"],
+    ["#777777", "#000000", false, "#1a1a1a"],
+    ["#f4e4bc", "#000000", true, "#1a1a1a"],
+    ["#ffffff", "#000000", true, "#1a1a1a"],
+  ];
+  for (const [colour, text, border, name] of samples) {
+    assert.equal(valid(await submit(ctx, "save_styling", { colour, footer: "" })).toast.type, "success");
+    assert.equal(valid(await click(ctx, "sample")).toast.type, "success");
+    const { html, text: plain } = ctx.sent.at(-1);
+    const link = html.match(/<a href="([^"]+)" style="([^"]+)">View your order<\/a>/);
+    assert.equal(link?.[1], "https://store.example.test/track-order");
+    assert.ok(link[2].includes(`background:${colour};color:${text};`), colour);
+    assert.equal(link[2].includes("border:1px solid #000000"), border, colour);
+    assert.ok(html.includes(`font-weight:700;color:${name}">Camp Store</div>`), colour);
+    assert.match(plain, /View your order: https:\/\/store\.example\.test\/track-order/);
+  }
+});
+
 test("'Email me a sample order' sends a sample order confirmation to the signed-in Administrator", async () => {
   const ctx = store();
   const answer = valid(await click(ctx, "sample"));

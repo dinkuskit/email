@@ -50,12 +50,22 @@ const addressLines = (to: Address) => [to.name, to.line1, to.line2, [to.city, [t
 
 const FONT = "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif";
 const MUTED = "color:#6b6b6b";
+const WHITE = "#ffffff", INK = "#1a1a1a";
+
+/** WCAG contrast against the white email card for a saved six-digit sRGB colour. */
+function whiteContrast(colour: string): number {
+  const linear = (start: number) => {
+    const value = Number.parseInt(colour.slice(start, start + 2), 16) / 255;
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  };
+  return 1.05 / (0.2126 * linear(1) + 0.7152 * linear(3) + 0.0722 * linear(5) + 0.05);
+}
 
 /** The frame every email shares: logo or store name, the body, the footer line and the store's name. */
 function frame(look: Look, title: string, body: string): string {
   const head = look.logoUrl
     ? `<img src="${escape(look.logoUrl)}" alt="${escape(look.store)}" style="display:block;max-width:180px;max-height:60px;border:0">`
-    : `<div style="font-size:20px;font-weight:700;color:${look.colour}">${escape(look.store)}</div>`;
+    : `<div style="font-size:20px;font-weight:700;color:${whiteContrast(look.colour) >= 4.5 ? look.colour : INK}">${escape(look.store)}</div>`;
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${escape(title)}</title></head>` +
     `<body style="margin:0;padding:0;background:#f4f4f4;${FONT}">` +
     `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f4f4"><tr><td align="center" style="padding:24px 12px">` +
@@ -67,8 +77,13 @@ function frame(look: Look, title: string, body: string): string {
 
 const heading = (words: string) => `<h1 style="margin:24px 0 8px;font-size:22px;line-height:1.3">${escape(words)}</h1>`;
 const paragraph = (words: string) => `<p style="margin:0 0 20px">${escape(words)}</p>`;
-const button = (look: Look, label: string, href: string) =>
-  `<p style="margin:0 0 24px"><a href="${escape(href)}" style="display:inline-block;background:${look.colour};color:#ffffff;text-decoration:none;font-weight:600;padding:12px 20px;border-radius:6px">${escape(label)}</a></p>`;
+function button(look: Look, label: string, href: string): string {
+  const contrast = whiteContrast(look.colour);
+  // Keep the chosen fill. If white misses AA, black meets it on that fill.
+  const text = contrast >= 4.5 ? WHITE : "#000000";
+  const border = contrast < 3 ? ";border:1px solid #000000" : "";
+  return `<p style="margin:0 0 24px"><a href="${escape(href)}" style="display:inline-block;background:${look.colour};color:${text};text-decoration:none;font-weight:600;padding:12px 20px;border-radius:6px${border}">${escape(label)}</a></p>`;
+}
 const row = (left: string, right: string, strong = false) =>
   `<tr><td style="padding:8px 0;border-top:1px solid #e6e6e6${strong ? ";font-weight:700;font-size:17px" : ""}">${left}</td>` +
   `<td align="right" style="padding:8px 0;border-top:1px solid #e6e6e6;white-space:nowrap${strong ? ";font-weight:700;font-size:17px" : ""}">${right}</td></tr>`;
