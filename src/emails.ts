@@ -121,17 +121,23 @@ export function laterShipment(record: EmailRecord, item: { at: string; data: unk
 /**
  * Writes a later shipment onto the waiting email for `id`. The write lands only while that row
  * still waits, so a send that has claimed the row, or already settled it, is left untouched.
- * A lost race is read again; three misses and this delivery stops, rather than writing over a claim.
+ * A lost race is read again. True when the shipment is kept, or when the row is missing, claimed,
+ * settled, or already holds this completion time or a newer one. False when three writes miss and
+ * the row still waits on an older shipment: the caller fails that delivery, and the courier bookmark stays.
  */
-export async function keepLaterShipment(ctx: PluginContext, id: string, item: { at: string; data: unknown }, now: number): Promise<void> {
+export async function keepLaterShipment(ctx: PluginContext, id: string, item: { at: string; data: unknown }, now: number): Promise<boolean> {
   for (let attempt = 0; attempt < 3; attempt++) {
     const stored = await emails(ctx).getVersioned(id);
     const record = stored?.value as EmailRecord | undefined;
-    if (!stored || !record) return;
+    if (!stored || !record) return true;
     const next = laterShipment(record, item, now);
-    if (!next) return;
-    if ((await emails(ctx).compareAndSet(id, stored.revision, next)).applied) return;
+    if (!next) return true;
+    if ((await emails(ctx).compareAndSet(id, stored.revision, next)).applied) return true;
   }
+  const stored = await emails(ctx).getVersioned(id);
+  const record = stored?.value as EmailRecord | undefined;
+  if (!stored || !record || !laterShipment(record, item, now)) return true;
+  return false;
 }
 
 /** A courier item as a record, ready to keep; a news item out of shape is kept as not sent. */

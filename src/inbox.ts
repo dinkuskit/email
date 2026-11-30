@@ -65,12 +65,16 @@ export async function courierInbox(route: SandboxedRouteContext, ctx: PluginCont
     // Stored when the id is new, so a repeated delivery never creates a second email.
     // A shipping email that still waits takes a later shipment under that id. The write lands
     // only while the row still waits, so a send that has claimed it is not overwritten.
+    // Three missed writes, with the row still waiting on an older shipment, fail this delivery
+    // before the bookmark below can move.
     const delivery = { id, at, data: (item as Record<string, unknown>).data };
     if ((await emails(ctx).compareAndSet(id, null, received(kind, delivery, origin, now))).applied) {
       saved++;
       continue;
     }
-    if (kind === "shipped") await keepLaterShipment(ctx, id, delivery, now);
+    if (kind === "shipped" && !(await keepLaterShipment(ctx, id, delivery, now))) {
+      throw new PluginRouteError("SHIPMENT_NOT_KEPT", "A later shipment is still waiting and was not kept.", 500);
+    }
   }
   if (items.length > 0) await ctx.kv.set(LAST_NEWS, new Date(now).toISOString());
   // The bookmark moves only after the news is kept, and only from the bookmark this batch was asked from,
