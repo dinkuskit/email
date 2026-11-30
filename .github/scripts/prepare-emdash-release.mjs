@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { appendFile, copyFile, cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, cp, lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const MAX_PLUGIN_BYTES = 131_072;
@@ -66,6 +66,51 @@ function parseArgs(argv) {
   return options;
 }
 
+const RELEASE_DIR_ERROR = "Release directory leaves the repository";
+
+function releaseSegments(candidate) {
+  if (typeof candidate !== "string" || candidate.length === 0 || /[\0\r\n]/.test(candidate) || isAbsolute(candidate)) {
+    throw new Error(RELEASE_DIR_ERROR);
+  }
+  const segments = [];
+  for (const part of candidate.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") throw new Error(RELEASE_DIR_ERROR);
+    segments.push(part);
+  }
+  if (segments.length === 0) throw new Error(RELEASE_DIR_ERROR);
+  return segments;
+}
+
+function releaseInside(rootDir, rootReal, segments) {
+  const rel = relative(rootReal, join(rootReal, ...segments));
+  if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw new Error(RELEASE_DIR_ERROR);
+  return join(rootDir, ...segments);
+}
+
+/** The release directory is removed and recreated, so it has to stay inside the repository and cannot be a symlink. */
+export async function confinedReleaseDir(rootDir, outDir) {
+  if (typeof rootDir !== "string" || rootDir.length === 0) throw new Error(RELEASE_DIR_ERROR);
+  const segments = releaseSegments(outDir);
+  const rootReal = await realpath(rootDir);
+  let cursor = rootReal;
+  for (let index = 0; index < segments.length; index += 1) {
+    const next = join(cursor, segments[index]);
+    let info;
+    try {
+      info = await lstat(next);
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+      return releaseInside(rootDir, rootReal, segments);
+    }
+    if (info.isSymbolicLink()) throw new Error(RELEASE_DIR_ERROR);
+    if (index < segments.length - 1 && !info.isDirectory()) throw new Error(RELEASE_DIR_ERROR);
+    cursor = next;
+  }
+  return releaseInside(rootDir, rootReal, segments);
+}
+
+async function main() {
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const {
   outDir,
@@ -74,7 +119,7 @@ const {
   name: requestedName,
   githubOutput,
 } = parseArgs(process.argv.slice(2));
-const releaseDir = resolve(rootDir, outDir);
+const releaseDir = await confinedReleaseDir(rootDir, outDir);
 
 const rootPackage = JSON.parse(await readFile(resolve(rootDir, "package.json"), "utf8"));
 // The manifest keeps whole-line `//` comments (why each capability is asked for); JSON.parse needs them gone.
@@ -236,4 +281,9 @@ try {
   );
 } finally {
   await rm(tempDir, { recursive: true, force: true });
+}
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  await main();
 }

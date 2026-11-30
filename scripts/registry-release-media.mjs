@@ -1,5 +1,5 @@
-import { appendFile, copyFile, mkdir, readFile, realpath, stat } from "node:fs/promises";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { appendFile, copyFile, lstat, mkdir, readFile, realpath, stat } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -19,6 +19,52 @@ async function boundedFile(root, path, maximum) {
   return { path: file, rel, bytes };
 }
 
+const LISTING_PATH_ERROR = "Listing path leaves its allowed root";
+
+function listingSegments(candidate) {
+  if (typeof candidate !== "string" || candidate.length === 0 || /[\0\r\n]/.test(candidate) || isAbsolute(candidate)) {
+    throw new Error(LISTING_PATH_ERROR);
+  }
+  const segments = [];
+  for (const part of candidate.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") throw new Error(LISTING_PATH_ERROR);
+    segments.push(part);
+  }
+  if (segments.length === 0) throw new Error(LISTING_PATH_ERROR);
+  return segments;
+}
+
+function listingInside(rootDir, rootReal, segments) {
+  const rel = relative(rootReal, join(rootReal, ...segments));
+  if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw new Error(LISTING_PATH_ERROR);
+  return join(rootDir, ...segments);
+}
+
+// Missing tail is allowed for a copy destination. A symlink is not: copy and mkdir follow it.
+async function confinedListingPath(rootDir, candidate, allowMissing) {
+  if (typeof rootDir !== "string" || rootDir.length === 0) throw new Error(LISTING_PATH_ERROR);
+  const segments = listingSegments(candidate);
+  const rootReal = await realpath(rootDir);
+  let cursor = rootReal;
+  for (let index = 0; index < segments.length; index += 1) {
+    const next = join(cursor, segments[index]);
+    let info;
+    try {
+      info = await lstat(next);
+    } catch (error) {
+      if (error?.code === "ENOENT" && allowMissing) return listingInside(rootDir, rootReal, segments);
+      throw new Error(LISTING_PATH_ERROR);
+    }
+    if (info.isSymbolicLink()) throw new Error(LISTING_PATH_ERROR);
+    const last = index === segments.length - 1;
+    if (!last && !info.isDirectory()) throw new Error(LISTING_PATH_ERROR);
+    if (last && !info.isFile()) throw new Error(LISTING_PATH_ERROR);
+    cursor = next;
+  }
+  return listingInside(rootDir, rootReal, segments);
+}
+
 function checkImage(path, bytes) {
   if (bytes.subarray(0, 3).equals(Buffer.from([255, 216, 255]))) return;
   if (bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return;
@@ -31,7 +77,7 @@ function checkImage(path, bytes) {
 // manifest in .emdash-release carries the gated slug and version, so its images are copied
 // beside it at the same relative paths, after the same checks the Action applies.
 export async function prepareListingMedia({ root = ROOT, manifestFile, ref, githubOutput }) {
-  const manifestPath = resolve(root, manifestFile);
+  const manifestPath = await confinedListingPath(root, manifestFile, false);
   const listingDirectory = dirname(manifestPath);
   const config = JSON.parse(await readFile(manifestPath, "utf8"));
   const version = config.version;
@@ -46,14 +92,17 @@ export async function prepareListingMedia({ root = ROOT, manifestFile, ref, gith
   for (const entry of entries) {
     const image = await boundedFile(root, entry.file, MAX_IMAGE_BYTES);
     checkImage(image.rel, image.bytes);
-    if (relative(listingDirectory, resolve(listingDirectory, entry.file)).startsWith("..")) throw new Error("Listing image path leaves the manifest directory");
-    images.push({ from: image.path, to: resolve(listingDirectory, entry.file) });
+    const to = await confinedListingPath(listingDirectory, entry.file, true);
+    images.push({ from: image.path, to });
   }
   for (const { from, to } of images) {
     await mkdir(dirname(to), { recursive: true });
     await copyFile(from, to);
   }
   const pluginDirectory = relative(root, listingDirectory);
+  if (pluginDirectory === ".." || pluginDirectory.startsWith(`..${sep}`) || isAbsolute(pluginDirectory) || /[\0\r\n]/.test(pluginDirectory)) {
+    throw new Error("Plugin directory leaves the repository");
+  }
   if (githubOutput) await appendFile(githubOutput, `plugin-directory=${pluginDirectory}\n`);
   return { pluginDirectory, images: images.map(({ to }) => relative(root, to)) };
 }
