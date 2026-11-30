@@ -318,7 +318,7 @@ test("a refused hand-over gets its content back for the next try, and the retry 
   const ctx = store();
   const item = paid();
   await deliver(ctx, "order.paid", [item]);
-  ctx.fail.push("timeout");
+  ctx.fail.push("550 mailbox unavailable");
   await run(ctx);
   const waiting = await row(ctx, item.id);
   assert.equal(waiting.state, "waiting");
@@ -386,7 +386,7 @@ test("a cart email Commerce refuses because the shopper stopped cart emails is n
   await ctx.kv.set("state:cart-mode", "all");
   const first = left(), second = left({ email: "bo@buyer.test" });
   await deliver(ctx, "cart.left", [first, second]);
-  ctx.fail.push("Plugin dinkus-commerce:0.9.0 hook email:beforeSend failed: CART_EMAIL_STOPPED: This shopper stopped cart emails.", "timeout");
+  ctx.fail.push("Plugin dinkus-commerce:0.9.0 hook email:beforeSend failed: CART_EMAIL_STOPPED: This shopper stopped cart emails.", "550 mailbox unavailable");
   await run(ctx);
   const stopped = await row(ctx, first.id);
   assert.deepEqual([stopped.state, stopped.reason, stopped.tries, "news" in stopped], ["skipped", "Not sent: the shopper stopped cart emails", 1, false]);
