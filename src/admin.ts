@@ -99,10 +99,14 @@ export function page(ctx: PluginContext, v: View, toast?: Toast): BlockResponse 
     { type: "banner", variant: "alert", description: CART_NOTE },
     { type: "actions", elements: [{ type: "link", label: "How to switch to SMTP", target: { kind: "external", url: SMTP_GUIDE } }] });
 
+  // Without a public site address, ctx.url returns a relative path. Block Kit rejects it as an external link.
+  const settingsUrl = ctx.url("/_emdash/admin/settings/email");
+  const settings: Block = /^https?:\/\//i.test(settingsUrl) && URL.canParse(settingsUrl)
+    ? { type: "actions", elements: [{ type: "link", label: "Open Settings > Email", target: { kind: "external", url: settingsUrl } }] }
+    : context("Open Settings > Email from the admin sidebar.");
   blocks.push({ type: "divider" }, header("How your emails are sent"),
     section(v.noSender ? "Sender: none set up." : "Sender: the one picked in Settings > Email."),
-    { type: "actions", elements: [{ type: "link", label: "Open Settings > Email", target: { kind: "external", url: ctx.url("/_emdash/admin/settings/email") } }] },
-    courierBlock(v.courier));
+    settings, courierBlock(v.courier));
 
   blocks.push({ type: "divider" }, header("Email styling"), context("Used on every email this page sends."),
     section("Logo"), v.logo,
