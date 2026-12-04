@@ -44,7 +44,7 @@ const plugin: SandboxedPlugin = {
       if ((route.input as { type?: unknown } | null)?.type === "page_load") await ensureSendTask(ctx);
       return storeEmailsAdmin(route, ctx);
     } },
-    // The store's courier only (plugin-communication-rule-20261122): private, and it refuses any signed-in caller.
+    // The store's courier only (plugin-communication-rule-20261122): private, and it refuses every signed-in caller.
     "courier/inbox": { public: false, permission: "plugins:manage", methods: ["POST"], handler: courierInbox },
     // The email logo, for shoppers' mail apps (store-email-styling-20261122). Serves only the image the owner picked.
     logo: { public: true, methods: ["GET"], response: "raw", request: { body: "none" }, handler: logo },
