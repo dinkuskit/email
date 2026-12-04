@@ -5,14 +5,15 @@ import { cartMode, shippingOn, styling } from "./settings.js";
 
 /**
  * Every email Store emails sends or decides not to send, one record per item of courier news, kept by
- * the news id so a repeated delivery never sends a second email. While an email waits its record holds
+ * the news id so a repeated delivery never sends a second email. A shipping email that still waits
+ * takes a later shipment under that same id. While an email waits its record holds
  * what the email needs; once it is settled only the log line stays (who, masked, what, and the result).
  */
 export type State = "waiting" | "sent" | "failed" | "skipped" | "blocked" | "unknown";
 export interface EmailRecord {
   kind: Kind;
   state: State;
-  /** When it happened in Commerce, and when the news arrived here. */
+  /** When it happened in Commerce, and when the news arrived here. A shipment keeps its completion time, so a later correction can be told from an earlier replay. */
   at: string;
   receivedAt: string;
   /** Last change; the Recent emails list is ordered by it, and records older than 90 days are pruned by it. */
@@ -141,10 +142,81 @@ export function mask(address: string): string {
 
 const numbered = (number: number | null, words: string) => (number === null ? `Order ${words}` : `Order #${number} ${words}`);
 
+/** Completion time of a shipment: `shippedAt` when Commerce sent one, otherwise when the news happened. */
+function completionMs(at: string, data: unknown): number {
+  const happened = Date.parse(at);
+  if (typeof data === "object" && data !== null && !Array.isArray(data)) {
+    const stamp = (data as { shippedAt?: unknown }).shippedAt;
+    if (typeof stamp === "string") {
+      const shipped = Date.parse(stamp);
+      if (!Number.isNaN(shipped)) return shipped;
+    }
+  }
+  return happened;
+}
+
+const completionAt = (at: string, data: unknown) => {
+  const clock = completionMs(at, data);
+  return Number.isNaN(clock) ? at : new Date(clock).toISOString();
+};
+
+/**
+ * A later shipment for a shipping email that still waits. The wait, the try count and the time the
+ * news first arrived stay as they are; the shipment, and the log fields drawn from it, change.
+ * Null when this delivery must not write: the email is not waiting, the shipment cannot be read,
+ * or its completion time is not later than the one already kept.
+ */
+export function laterShipment(record: EmailRecord, item: { at: string; data: unknown }, now: number): EmailRecord | null {
+  if (record.kind !== "shipped" || record.state !== "waiting" || !record.news) return null;
+  const news = shippedNews(item.data);
+  if (!news) return null;
+  const incoming = completionMs(item.at, item.data);
+  const stored = Date.parse(record.at);
+  if (Number.isNaN(incoming) || Number.isNaN(stored) || incoming <= stored) return null;
+  let masked: string;
+  if (news.test) masked = "You (test order)";
+  else if (news.email) masked = mask(news.email);
+  else return null;
+  const next: EmailRecord = {
+    ...record,
+    at: new Date(incoming).toISOString(),
+    updatedAt: new Date(now).toISOString(),
+    label: numbered(news.number, "shipped"),
+    masked,
+    news,
+  };
+  if (news.test) next.test = true;
+  else delete next.test;
+  return next;
+}
+
+/**
+ * Writes a later shipment onto the waiting email for `id`. The write lands only while that row
+ * still waits, so a send that has claimed the row, or already settled it, is left untouched.
+ * A lost race is read again. True when the shipment is kept, or when the row is missing, claimed,
+ * settled, or already holds this completion time or a newer one. False when three writes miss and
+ * the row still waits on an older shipment: the caller fails that delivery, and the courier bookmark stays.
+ */
+export async function keepLaterShipment(ctx: PluginContext, id: string, item: { at: string; data: unknown }, now: number): Promise<boolean> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const stored = await emails(ctx).getVersioned(id);
+    const record = stored?.value as EmailRecord | undefined;
+    if (!stored || !record) return true;
+    const next = laterShipment(record, item, now);
+    if (!next) return true;
+    if ((await emails(ctx).compareAndSet(id, stored.revision, next)).applied) return true;
+  }
+  const stored = await emails(ctx).getVersioned(id);
+  const record = stored?.value as EmailRecord | undefined;
+  if (!stored || !record || !laterShipment(record, item, now)) return true;
+  return false;
+}
+
 /** A courier item as a record, ready to keep; a news item out of shape is kept as not sent. */
 export function received(kind: Kind, item: { id: string; at: string; data: unknown }, origin: string, now: number): EmailRecord {
   const iso = new Date(now).toISOString();
-  const base = { kind, at: item.at, receivedAt: iso, updatedAt: iso, tries: 0 };
+  const at = kind === "shipped" ? completionAt(item.at, item.data) : item.at;
+  const base = { kind, at, receivedAt: iso, updatedAt: iso, tries: 0 };
   const news = kind === "order" ? orderNews(item.data) : kind === "shipped" ? shippedNews(item.data) : cartNews(item.data, origin);
   const what = { order: "confirmation", shipped: "shipping confirmation", cart: "cart email" }[kind];
   if (!news) return { ...base, state: "skipped", label: `An ${what} Commerce sent could not be read`, masked: "", reason: "Not sent: the order news was out of shape" };

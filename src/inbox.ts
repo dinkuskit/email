@@ -1,5 +1,5 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
-import { emails, received } from "./emails.js";
+import { emails, keepLaterShipment, received } from "./emails.js";
 import { SENDER, TOPICS } from "./news.js";
 
 /**
@@ -62,8 +62,19 @@ export async function courierInbox(route: SandboxedRouteContext, ctx: PluginCont
     const id = record(item) && typeof item.id === "string" && item.id.length > 0 && item.id.length <= 200 ? item.id : null;
     const at = record(item) ? when(item.at) : null;
     if (!id || !at) continue;
-    // Created only when absent, so a repeated delivery changes nothing and never sends a second email.
-    if ((await emails(ctx).compareAndSet(id, null, received(kind, { id, at, data: (item as Record<string, unknown>).data }, origin, now))).applied) saved++;
+    // Stored when the id is new, so a repeated delivery never creates a second email.
+    // A shipping email that still waits takes a later shipment under that id. The write lands
+    // only while the row still waits, so a send that has claimed it is not overwritten.
+    // Three missed writes, with the row still waiting on an older shipment, fail this delivery
+    // before the bookmark below can move.
+    const delivery = { id, at, data: (item as Record<string, unknown>).data };
+    if ((await emails(ctx).compareAndSet(id, null, received(kind, delivery, origin, now))).applied) {
+      saved++;
+      continue;
+    }
+    if (kind === "shipped" && !(await keepLaterShipment(ctx, id, delivery, now))) {
+      throw new PluginRouteError("SHIPMENT_NOT_KEPT", "A later shipment is still waiting and was not kept.", 500);
+    }
   }
   if (items.length > 0) await ctx.kv.set(LAST_NEWS, new Date(now).toISOString());
   // The bookmark moves only after the news is kept, and only from the bookmark this batch was asked from,
