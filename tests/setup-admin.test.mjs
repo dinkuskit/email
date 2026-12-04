@@ -29,6 +29,16 @@ test("Store emails opens and saves settings before the site has a public address
   assert.deepEqual(ctx.sent, []);
 });
 
+test("Store emails uses the sidebar hint when an absolute settings URL is malformed", async () => {
+  const ctx = store();
+  const url = ctx.url;
+  ctx.url = target => target === path ? "https://[" : url(target);
+  const page = await load(ctx);
+  assertValid(page);
+  assert.equal(settingsLink(page), undefined);
+  assert.ok(page.blocks.some(block => block.type === "context" && block.text === "Open Settings > Email from the admin sidebar."));
+});
+
 test("Store emails keeps the direct settings link when the site has a public address", async () => {
   const ctx = store();
   const page = await load(ctx);

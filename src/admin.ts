@@ -101,9 +101,14 @@ export function page(ctx: PluginContext, v: View, toast?: Toast): BlockResponse 
 
   // Without a public site address, ctx.url returns a relative path. Block Kit rejects it as an external link.
   const settingsUrl = ctx.url("/_emdash/admin/settings/email");
-  const settings: Block = /^https?:\/\//i.test(settingsUrl) && URL.canParse(settingsUrl)
-    ? { type: "actions", elements: [{ type: "link", label: "Open Settings > Email", target: { kind: "external", url: settingsUrl } }] }
-    : context("Open Settings > Email from the admin sidebar.");
+  let settings: Block = context("Open Settings > Email from the admin sidebar.");
+  if (/^https?:\/\//i.test(settingsUrl)) {
+    try {
+      // The sandbox exposes the URL constructor, but not URL.canParse.
+      new URL(settingsUrl);
+      settings = { type: "actions", elements: [{ type: "link", label: "Open Settings > Email", target: { kind: "external", url: settingsUrl } }] };
+    } catch { /* Keep the sidebar hint if the address is invalid. */ }
+  }
   blocks.push({ type: "divider" }, header("How your emails are sent"),
     section(v.noSender ? "Sender: none set up." : "Sender: the one picked in Settings > Email."),
     settings, courierBlock(v.courier));
