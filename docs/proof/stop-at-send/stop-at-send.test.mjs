@@ -27,7 +27,7 @@ test("a cart email waiting for a retry when its shopper stops cart emails is nev
   const delivered = [], tries = [];
   // The store's sender: down for the first try, then working.
   const sender = definePlugin({ id: "test-sender", version: "0.0.0", capabilities: ["hooks.email-transport:register"],
-    hooks: { "email:deliver": { exclusive: true, handler: async ({ message }) => { tries.push(message.to); if (tries.length === 1) throw Error("sender timed out"); delivered.push(message); } } } });
+    hooks: { "email:deliver": { exclusive: true, handler: async ({ message }) => { tries.push(message.to); if (tries.length === 1) throw Error("smtp refused the message"); delivered.push(message); } } } });
   const runtime = await EmDashRuntime.create({
     config: { database: { entrypoint: `stop-at-send-${crypto.randomUUID()}`, type: "sqlite", config: { url } } },
     plugins: [sender], createSandboxRunner, sandboxEnabled: true, sandboxedPluginEntries: [commerce, storeEmails],

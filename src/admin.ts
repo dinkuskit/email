@@ -40,7 +40,7 @@ const CART_LABELS: Record<CartMode, string> = { off: "Off", ticked: "Shoppers wh
 /** Store emails' own note under the cart email choice, word for word from store-email-sender-20261122 item 3. */
 export const CART_NOTE = "Cart emails are marketing, so they need an SMTP sender. Cloudflare's sender doesn't allow marketing email, so cart emails won't go out while it is picked in Settings > Email.";
 
-const RESULT: Record<EmailRecord["state"], string> = { waiting: "🟡 Waiting", sent: "🟢 Sent", failed: "🔴 Not sent", skipped: "⚪ Not sent", blocked: "⚪ Not sent" };
+const RESULT: Record<EmailRecord["state"], string> = { waiting: "🟡 Waiting", sent: "🟢 Sent", failed: "🔴 Not sent", skipped: "⚪ Not sent", blocked: "⚪ Not sent", unknown: "🟡 Unknown" };
 function result(record: EmailRecord): string {
   if (record.state === "waiting" && record.tries > 0) return "🔴 Failed, trying again";
   if (record.state === "sent") return RESULT.sent;

@@ -9,7 +9,7 @@ import { cartMode, shippingOn, styling } from "./settings.js";
  * takes a later shipment under that same id. While an email waits its record holds
  * what the email needs; once it is settled only the log line stays (who, masked, what, and the result).
  */
-export type State = "waiting" | "sent" | "failed" | "skipped" | "blocked";
+export type State = "waiting" | "sent" | "failed" | "skipped" | "blocked" | "unknown";
 export interface EmailRecord {
   kind: Kind;
   state: State;
@@ -27,7 +27,7 @@ export interface EmailRecord {
   /** When a waiting email is next due. */
   nextTry?: string;
   sentAt?: string;
-  /** Why it was not sent, or why it is being tried again. */
+  /** Why it was not sent, why it is being tried again, or why a handoff was not confirmed. */
   reason?: string;
   /** What the email needs, only while it waits. */
   news?: OrderNews | ShippedNews | CartNews;
@@ -61,6 +61,78 @@ const BLOCKED = /MARKETING_BLOCKED/;
  * waited or was being retried (cart-email-stop-at-send-20261123). EmDash puts the plugin and hook in front of it.
  */
 const STOPPED = /CART_EMAIL_STOPPED/;
+/**
+ * EmDash's `email:deliver` deadline rejects the caller with "Hook timeout after 5000ms" (and a sandboxed
+ * caller sees that text inside "Bridge call email/send failed") while the provider keeps running and may
+ * still accept the message. A wall-time limit, an abort, a timeout after the connection is open, or a
+ * dropped connection is the same kind of unknown: the email is not tried again. A connection that never
+ * opened (a connect timeout, or a refused, missing, or unreachable host) never left the store, so it still retries.
+ */
+const UNKNOWN_TIMEOUT = "Unknown: the handoff timed out. Not tried again, in case the sender already took it";
+const UNKNOWN_DROP = "Unknown: the handoff dropped. Not tried again, in case the sender already took it";
+const HOST_DEADLINE = /hook timeout after \d+\s*ms|exceeded wall-time limit/i;
+const TIMEOUT_TEXT = /\b(?:etimedout|und_err_(?:headers|body)_timeout)\b|\btimed out\b|\btimeout\b/i;
+const DROP_CODE = /^(?:ECONNRESET|ECONNABORTED|EPIPE|UND_ERR_SOCKET|UND_ERR_ABORTED|ABORT_ERR)$/;
+const REFUSED_CODE = /^(?:ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ENETDOWN)$/;
+const DROP_TEXT = /socket hang up|\bfetch failed\b|operation was aborted|\bconnection reset\b|\baborted\b|\beconnreset\b|\beconnaborted\b|\bepipe\b|\bund_err_socket\b|\bund_err_aborted\b/i;
+const POST_CONNECT = /^(?:UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT)$/i;
+
+function own(value: unknown, key: string): unknown {
+  if (typeof value !== "object" || value === null || !(key in value)) return undefined;
+  return (value as Record<string, unknown>)[key];
+}
+
+interface Clue { name: string; code: string; syscall: string; message: string }
+
+/** The error plus a few causes, as name, code, syscall and message. A string throw has only a message. */
+function clues(error: unknown): Clue[] {
+  const out: Clue[] = [];
+  const seen: unknown[] = [];
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current != null && !seen.includes(current); depth++) {
+    seen.push(current);
+    if (typeof current === "string") return [...out, { name: "", code: "", syscall: "", message: current }];
+    const name = own(current, "name"), code = own(current, "code"), syscall = own(current, "syscall"), message = own(current, "message");
+    out.push({
+      name: typeof name === "string" ? name : "",
+      code: typeof code === "string" ? code : "",
+      syscall: typeof syscall === "string" ? syscall : "",
+      message: typeof message === "string" ? message : "",
+    });
+    const cause = own(current, "cause");
+    if (cause === undefined) break;
+    current = cause;
+  }
+  return out;
+}
+
+/** The sender connection never opened, so the message was not handed over. */
+function connectTimeout(clue: Clue): boolean {
+  if (/^UND_ERR_CONNECT_TIMEOUT$/i.test(clue.code) || clue.name === "ConnectTimeoutError") return true;
+  if (/\bUND_ERR_CONNECT_TIMEOUT\b/i.test(clue.message) || /\bconnect etimedout\b/i.test(clue.message)) return true;
+  if (clue.syscall === "connect" && clue.code === "ETIMEDOUT") return true;
+  return /^connection timeout$/i.test(clue.message.trim()) && (clue.code === "ETIMEDOUT" || clue.code === "ESOCKET");
+}
+
+/** A read, write, header, or body timeout, or a reset, after the connection existed. */
+function openedThenFailed(clue: Clue): boolean {
+  return clue.name === "AbortError" || DROP_CODE.test(clue.code) || POST_CONNECT.test(clue.code) || /\b(?:read|write)\s+etimedout\b/i.test(clue.message);
+}
+
+/**
+ * "timeout" when a deadline or a timeout after the connection opened cut off the reply, "drop" when
+ * the connection or the call was aborted, and null when the sender is known not to have taken the email.
+ * A timeout while opening the connection is null: the message never left.
+ */
+function unknownHandoff(error: unknown): "timeout" | "drop" | null {
+  const list = clues(error);
+  const text = list.map(clue => `${clue.name}\n${clue.code}\n${clue.message}`).join("\n");
+  if (list.some(connectTimeout) && !list.some(openedThenFailed)) return null;
+  if (HOST_DEADLINE.test(text) || list.some(clue => clue.name === "HookTimeoutError" || clue.name === "TimeoutError") || TIMEOUT_TEXT.test(text)) return "timeout";
+  if (list.some(clue => REFUSED_CODE.test(clue.code)) && !list.some(clue => clue.name === "AbortError" || DROP_CODE.test(clue.code))) return null;
+  if (list.some(clue => clue.name === "AbortError" || DROP_CODE.test(clue.code)) || DROP_TEXT.test(text)) return "drop";
+  return null;
+}
 
 /** "j••••@gmail.com": enough for the owner to tell emails apart, and never a whole address on the page. */
 export function mask(address: string): string {
@@ -208,10 +280,13 @@ export interface RunResult { sent: number; failed: number; skipped: number; reas
  * still waits, so two runs at once never send it twice. That write already drops the email's content
  * (address, ship-to, cart links): the content goes to the sender from memory, and is written back only
  * when the sender refuses it and it waits for another try. So an email the sender took is never sent
- * again, and a run stopped mid-send leaves only the log line. A failed hand-over waits and is tried
- * again; the fifth failure gives it up. A cart email the template's Cloudflare guard refuses is not
- * tried again. Without a sender or the site's address nothing is sent, but emails still give up after
- * 3 days, or when the owner's choices no longer want them, and their content is dropped.
+ * again, and a run stopped mid-send leaves only the log line. A refused hand-over waits and is tried
+ * again; the fifth refusal gives it up. A connection that never opened is a refusal and waits too.
+ * A timeout after the connection is open, an abort, or a dropped connection is not a refusal:
+ * the sender may already have taken the email, so the content stays dropped and it is not tried again.
+ * A cart email the template's Cloudflare guard refuses is not tried again. Without a sender or the
+ * site's address nothing is sent, but emails still give up after 3 days, or when the owner's choices
+ * no longer want them, and their content is dropped.
  */
 export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<RunResult> {
   const result: RunResult = { sent: 0, failed: 0, skipped: 0 };
@@ -265,9 +340,13 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
       await emails(ctx).compareAndSet(id, claim.revision, { ...unsent, state: "skipped", reason: "Not sent: the shopper stopped cart emails" });
       continue;
     }
+    const outcome = unknownHandoff(refusal);
     result.failed++;
     if (BLOCKED.test(words)) change = { ...unsent, state: "blocked", reason: "Not sent: cart emails need an SMTP sender" };
-    else if (tries > RETRY_MINUTES.length) {
+    else if (outcome) {
+      ctx.log.warn("An email's handoff to the store's email sender was not confirmed, so it was not tried again", { kind: record.kind, tries });
+      change = { ...unsent, state: "unknown", reason: outcome === "timeout" ? UNKNOWN_TIMEOUT : UNKNOWN_DROP };
+    } else if (tries > RETRY_MINUTES.length) {
       ctx.log.warn("An email could not be handed to the store's email sender and was given up on", { kind: record.kind, tries });
       change = { ...unsent, state: "failed", reason: "Failed 5 times; not sent" };
     } else {
