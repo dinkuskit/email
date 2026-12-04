@@ -340,7 +340,7 @@ test("a refused hand-over gets its content back for the next try, and the retry 
   const ctx = store();
   const item = paid();
   await deliver(ctx, "order.paid", [item]);
-  ctx.fail.push("timeout");
+  ctx.fail.push("550 mailbox unavailable");
   await run(ctx);
   const waiting = await row(ctx, item.id);
   assert.equal(waiting.state, "waiting");
@@ -408,7 +408,7 @@ test("a cart email Commerce refuses because the shopper stopped cart emails is n
   await ctx.kv.set("state:cart-mode", "all");
   const first = left(), second = left({ email: "bo@buyer.test" });
   await deliver(ctx, "cart.left", [first, second]);
-  ctx.fail.push("Plugin dinkus-commerce:0.9.0 hook email:beforeSend failed: CART_EMAIL_STOPPED: This shopper stopped cart emails.", "timeout");
+  ctx.fail.push("Plugin dinkus-commerce:0.9.0 hook email:beforeSend failed: CART_EMAIL_STOPPED: This shopper stopped cart emails.", "550 mailbox unavailable");
   await run(ctx);
   const stopped = await row(ctx, first.id);
   assert.deepEqual([stopped.state, stopped.reason, stopped.tries, "news" in stopped], ["skipped", "Not sent: the shopper stopped cart emails", 1, false]);
@@ -631,7 +631,7 @@ test("a refused shipping email keeps a correction that arrived while it was wait
   const ctx = store();
   const { first, second } = correctedShipment();
   await deliver(ctx, "order.shipped", [first]);
-  ctx.fail.push("timeout");
+  ctx.fail.push("550 mailbox unavailable");
   await run(ctx);
   assert.equal((await row(ctx, first.id)).state, "waiting");
   assert.equal((await row(ctx, first.id)).tries, 1);
@@ -708,7 +708,7 @@ test("a shipment email stored before this correction behaviour still sends, and 
   assert.equal(kept.news, undefined);
   assert.equal(await settled.storage.emails.count(), 1);
 
-  for (const state of ["failed", "skipped", "blocked"]) {
+  for (const state of ["failed", "skipped", "blocked", "unknown"]) {
     const prior = store();
     await prior.storage.emails.put("order-legacy:shipped", {
       kind: "shipped", state, at, receivedAt: at, updatedAt: at, label: "Order #1042 shipped",
@@ -720,6 +720,25 @@ test("a shipment email stored before this correction behaviour still sends, and 
     assert.equal((await row(prior, "order-legacy:shipped")).state, state, state);
     assert.equal((await row(prior, "order-legacy:shipped")).news, undefined, state);
   }
+});
+
+test("a shipment correction after an ambiguous timeout leaves the unknown row alone and does not resend", async () => {
+  const ctx = store();
+  const { first, second } = correctedShipment();
+  await deliver(ctx, "order.shipped", [first], null, "s1");
+  ctx.fail.push(Object.assign(new Error("Hook timeout after 5000ms"), { name: "HookTimeoutError" }));
+  await run(ctx);
+  const settled = await row(ctx, first.id);
+  assert.equal(settled.state, "unknown");
+  assert.equal(settled.news, undefined);
+  assert.deepEqual(await deliver(ctx, "order.shipped", [second], "s1", "s2"), { courier: 1, saved: 0, moved: true });
+  const after = await row(ctx, first.id);
+  assert.equal(after.state, "unknown");
+  assert.equal(after.reason, settled.reason);
+  assert.equal(after.news, undefined);
+  assert.equal(JSON.stringify(after).includes(NEW_TRACKING), false);
+  await run(ctx);
+  assert.equal(ctx.sent.length, 0);
 });
 
 test("a corrected TEST shipment still goes to the Administrator once, with the new tracking number", async () => {

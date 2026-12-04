@@ -56,7 +56,7 @@ function address(value: unknown): Address | null | undefined {
   return { name, line1, ...(line2 ? { line2 } : {}), city, ...(region ? { region } : {}), postalCode, country };
 }
 
-/** Lines that need a name and a quantity; a price where the topic has one. Null when any line is out of shape. */
+/** Lines that need a name and a quantity; a price where the topic has one. Null when a line is out of shape. */
 function lines(value: unknown, priced: boolean): Line[] | null {
   if (!Array.isArray(value) || value.length > LINES_MAX) return null;
   const out: Line[] = [];
