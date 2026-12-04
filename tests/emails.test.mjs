@@ -70,6 +70,28 @@ test("an order confirmation goes to the shopper about a minute after payment, th
   assert.equal(JSON.stringify(kept).includes(item.data.email), false);
 });
 
+test("a taxed order's confirmation shows its Sales tax row; an untaxed one shows none", async () => {
+  const ctx = store();
+  const usd = minor => ({ currency: "USD", minor });
+  const taxed = paid({ tax: usd("683"), total: usd("7683") }), untaxed = paid({ tax: null }), older = paid();
+  await deliver(ctx, "order.paid", [taxed, untaxed, older]);
+  await run(ctx);
+  assert.equal(ctx.sent.length, 3);
+  for (const part of [ctx.sent[0].text, ctx.sent[0].html]) {
+    assert.match(part, /Sales tax/);
+    assert.match(part, /\$6\.83/);
+    assert.match(part, /\$76\.83 USD/);
+  }
+  assert.match(ctx.sent[0].text, /Shipping: \$6\.00\nSales tax: \$6\.83\nTotal: \$76\.83 USD/);
+  for (const email of ctx.sent.slice(1)) assert.doesNotMatch(email.text + email.html, /Sales tax/);
+  // A tax that does not read as money is news out of shape: kept as not sent, never emailed with a wrong total.
+  const ctx2 = store();
+  const bad = paid({ tax: { currency: "USD", minor: "6.83" } });
+  await deliver(ctx2, "order.paid", [bad]);
+  await run(ctx2);
+  assert.equal(ctx2.sent.length, 0);
+});
+
 test("a TEST order's emails go to the store's first Administrator, marked as a test", async () => {
   const ctx = store();
   const order = paid({ test: true }), ship = shipped({ test: true });
@@ -400,4 +422,546 @@ test("a cart email Commerce refuses because the shopper stopped cart emails is n
   await run(ctx);
   assert.equal(ctx.sent.length, 0, "neither was ever sent");
   assert.equal((await row(ctx, first.id)).state, "skipped");
+});
+
+const OLD_TRACKING = "9400 1000 0000 0000 0000 01";
+const NEW_TRACKING = "9400 1000 0000 0000 0000 02";
+const trackLink = tracking => `https://tools.usps.com/go/TrackConfirmAction?tLabels=${tracking.replaceAll(" ", "")}`;
+
+/** The same shipment news id, first with the old tracking number and then with the corrected one. */
+function correctedShipment(extra = {}) {
+  const firstAt = new Date(Date.now() - 2 * MINUTE).toISOString();
+  const secondAt = new Date(Date.now() - MINUTE).toISOString();
+  const first = shipped({ carrier: "USPS", tracking: OLD_TRACKING }, firstAt);
+  const second = {
+    id: first.id,
+    at: secondAt,
+    data: {
+      ...first.data,
+      tracking: NEW_TRACKING,
+      shippedAt: secondAt,
+      lines: [{ productId: "cap", productName: "Trail Cap" }],
+      moreLines: 1,
+      ...extra,
+    },
+  };
+  return { first, second, secondAt };
+}
+
+const parts = email => [email.text, email.html];
+
+test("a corrected shipment that arrives while the shipping email waits is what gets sent, once", async () => {
+  const ctx = store();
+  const { first, second } = correctedShipment();
+  assert.deepEqual(await deliver(ctx, "order.shipped", [first], null, "s1"), { courier: 1, saved: 1, moved: true });
+  assert.equal((await row(ctx, first.id)).state, "waiting");
+  assert.equal((await row(ctx, first.id)).news.tracking, OLD_TRACKING);
+  assert.equal(ctx.sent.length, 0);
+  assert.deepEqual(await deliver(ctx, "order.shipped", [second], "s1", "s2"), { courier: 1, saved: 0, moved: true });
+  const waiting = await row(ctx, first.id);
+  assert.equal(await ctx.storage.emails.count(), 1);
+  assert.equal(waiting.state, "waiting");
+  assert.equal(waiting.tries, 0);
+  assert.equal(waiting.news.tracking, NEW_TRACKING);
+  assert.equal(waiting.news.carrier, "USPS");
+  assert.equal(waiting.news.lines[0].name, "Trail Cap");
+  assert.equal(waiting.news.moreLines, 1);
+  await run(ctx);
+  assert.equal(ctx.sent.length, 1);
+  const [email] = ctx.sent;
+  assert.equal(email.to, first.data.email);
+  assert.equal(email.subject, `Order #${first.data.number} is on its way`);
+  for (const part of parts(email)) {
+    assert.ok(part.includes(`Tracking number: ${NEW_TRACKING}`), part);
+    assert.ok(part.includes(trackLink(NEW_TRACKING)), part);
+    assert.ok(part.includes("Trail Cap"), part);
+    assert.ok(part.includes("and 1 more item"), part);
+    assert.equal(part.includes(OLD_TRACKING), false, part);
+    assert.equal(part.includes(trackLink(OLD_TRACKING)), false, part);
+    assert.equal(part.includes("Smoky Mountain Tee"), false, part);
+  }
+  assert.match(email.html, /Track your package/);
+  const kept = await row(ctx, first.id);
+  assert.equal(kept.state, "sent");
+  assert.equal(kept.news, undefined);
+  assert.equal(await ctx.storage.emails.count(), 1);
+});
+
+test("the same shipment delivered again with nothing new, while the email waits, stays one email", async () => {
+  const ctx = store();
+  const item = shipped({ carrier: "USPS", tracking: OLD_TRACKING });
+  await deliver(ctx, "order.shipped", [item], null, "s1");
+  const before = await row(ctx, item.id);
+  assert.deepEqual(await deliver(ctx, "order.shipped", [item], "s1", "s2"), { courier: 1, saved: 0, moved: true });
+  const after = await row(ctx, item.id);
+  assert.equal(await ctx.storage.emails.count(), 1);
+  assert.deepEqual(after, before);
+  await run(ctx);
+  assert.equal(ctx.sent.length, 1);
+  for (const part of parts(ctx.sent[0])) assert.ok(part.includes(OLD_TRACKING));
+  await deliver(ctx, "order.shipped", [item], "s2", "s3");
+  await run(ctx);
+  assert.equal(ctx.sent.length, 1);
+});
+
+test("an earlier shipment replay does not replace a corrected tracking number that is still waiting", async () => {
+  const ctx = store();
+  const { first, second } = correctedShipment();
+  await deliver(ctx, "order.shipped", [second], null, "s1");
+  const older = { ...first, at: new Date().toISOString(), data: { ...first.data, shippedAt: first.at } };
+  await deliver(ctx, "order.shipped", [older], "s1", "s2");
+  assert.equal((await row(ctx, first.id)).news.tracking, NEW_TRACKING);
+  await run(ctx);
+  assert.equal(ctx.sent.length, 1);
+  for (const part of parts(ctx.sent[0])) {
+    assert.ok(part.includes(NEW_TRACKING));
+    assert.equal(part.includes(OLD_TRACKING), false);
+  }
+});
+
+test("a later completion time replaces the waiting shipment even when the news time does not move", async () => {
+  const ctx = store();
+  const at = new Date(Date.now() - MINUTE).toISOString();
+  const first = shipped({ carrier: "USPS", tracking: OLD_TRACKING }, at);
+  const shippedAt = new Date().toISOString();
+  const second = { id: first.id, at, data: { ...first.data, tracking: NEW_TRACKING, shippedAt } };
+  await deliver(ctx, "order.shipped", [first]);
+  await deliver(ctx, "order.shipped", [second], "1", "2");
+  assert.equal((await row(ctx, first.id)).news.tracking, NEW_TRACKING);
+  await run(ctx);
+  assert.equal(ctx.sent.length, 1);
+  assert.ok(ctx.sent[0].text.includes(trackLink(NEW_TRACKING)));
+  assert.equal(ctx.sent[0].html.includes(trackLink(OLD_TRACKING)), false);
+});
+
+test("the same completion time with a different tracking number does not replace the waiting shipment", async () => {
+  const ctx = store();
+  const at = new Date().toISOString();
+  const first = shipped({ carrier: "USPS", tracking: OLD_TRACKING }, at);
+  const second = { id: first.id, at, data: { ...first.data, tracking: NEW_TRACKING, shippedAt: at } };
+  await deliver(ctx, "order.shipped", [first]);
+  await deliver(ctx, "order.shipped", [second], "1", "2");
+  assert.equal((await row(ctx, first.id)).news.tracking, OLD_TRACKING);
+  await run(ctx);
+  assert.ok(ctx.sent[0].text.includes(OLD_TRACKING));
+  assert.equal(ctx.sent[0].text.includes(NEW_TRACKING), false);
+});
+
+test("a shipment correction that cannot be read leaves the waiting email as it was", async () => {
+  const ctx = store();
+  const { first, second } = correctedShipment();
+  second.data.tracking = `9400\n${NEW_TRACKING}`;
+  await deliver(ctx, "order.shipped", [first]);
+  await deliver(ctx, "order.shipped", [second], "1", "2");
+  assert.equal((await row(ctx, first.id)).news.tracking, OLD_TRACKING);
+  await run(ctx);
+  assert.equal(ctx.sent.length, 1);
+  assert.ok(ctx.sent[0].text.includes(OLD_TRACKING));
+});
+
+test("a correction that arrives after the shipping email was sent does not send another", async () => {
+  const ctx = store();
+  const { first, second } = correctedShipment();
+  await deliver(ctx, "order.shipped", [first]);
+  await run(ctx);
+  assert.equal(ctx.sent.length, 1);
+  assert.ok(ctx.sent[0].text.includes(OLD_TRACKING));
+  await deliver(ctx, "order.shipped", [second], "1", "2");
+  const kept = await row(ctx, first.id);
+  assert.equal(kept.state, "sent");
+  assert.equal(kept.news, undefined);
+  assert.equal(JSON.stringify(kept).includes(NEW_TRACKING), false);
+  await run(ctx);
+  assert.equal(ctx.sent.length, 1);
+  assert.equal(await ctx.storage.emails.count(), 1);
+});
+
+test("a correction that arrives while the sender has the shipping email does not change that send or add one", async () => {
+  const ctx = store();
+  const { first, second } = correctedShipment();
+  await deliver(ctx, "order.shipped", [first], null, "s1");
+  const send = ctx.email.send;
+  ctx.email.send = async message => {
+    const claimed = await row(ctx, first.id);
+    assert.equal(claimed.state, "sent");
+    assert.equal(claimed.news, undefined);
+    await deliver(ctx, "order.shipped", [second], "s1", "s2");
+    assert.equal((await row(ctx, first.id)).state, "sent");
+    assert.equal((await row(ctx, first.id)).news, undefined);
+    return send(message);
+  };
+  await run(ctx);
+  await run(ctx);
+  assert.equal(ctx.sent.length, 1);
+  for (const part of parts(ctx.sent[0])) {
+    assert.ok(part.includes(OLD_TRACKING));
+    assert.equal(part.includes(NEW_TRACKING), false);
+  }
+});
+
+test("a correction that lands before the send claim replaces the shipment the next run sends", async () => {
+  const ctx = store();
+  const { first, second } = correctedShipment();
+  await deliver(ctx, "order.shipped", [first], null, "s1");
+  const emails = ctx.storage.emails;
+  const write = emails.compareAndSet.bind(emails);
+  let raced = false;
+  emails.compareAndSet = async (id, expected, data) => {
+    if (!raced && data?.state === "sent") {
+      raced = true;
+      await deliver(ctx, "order.shipped", [second], "s1", "s2");
+    }
+    return write(id, expected, data);
+  };
+  await run(ctx);
+  assert.equal(raced, true);
+  assert.equal(ctx.sent.length, 0);
+  assert.equal((await row(ctx, first.id)).state, "waiting");
+  assert.equal((await row(ctx, first.id)).news.tracking, NEW_TRACKING);
+  await run(ctx);
+  assert.equal(ctx.sent.length, 1);
+  for (const part of parts(ctx.sent[0])) {
+    assert.ok(part.includes(NEW_TRACKING));
+    assert.ok(part.includes(trackLink(NEW_TRACKING)));
+    assert.equal(part.includes(OLD_TRACKING), false);
+  }
+});
+
+test("a refused shipping email keeps a correction that arrived while it was waiting to be tried again", async () => {
+  const ctx = store();
+  const { first, second } = correctedShipment();
+  await deliver(ctx, "order.shipped", [first]);
+  ctx.fail.push("timeout");
+  await run(ctx);
+  assert.equal((await row(ctx, first.id)).state, "waiting");
+  assert.equal((await row(ctx, first.id)).tries, 1);
+  await deliver(ctx, "order.shipped", [second], "1", "2");
+  const waiting = await row(ctx, first.id);
+  assert.equal(waiting.state, "waiting");
+  assert.equal(waiting.tries, 1);
+  assert.equal(waiting.reason, "Failed, trying again");
+  assert.equal(waiting.news.tracking, NEW_TRACKING);
+  await due(ctx, first.id);
+  await run(ctx);
+  assert.equal(ctx.sent.length, 1);
+  assert.ok(ctx.sent[0].text.includes(NEW_TRACKING));
+  assert.equal(ctx.sent[0].text.includes(OLD_TRACKING), false);
+});
+
+test("a paid order or a left cart delivered again does not change the email that is waiting", async () => {
+  const ctx = store();
+  await ctx.kv.set("state:cart-mode", "all");
+  const order = paid();
+  const cart = left();
+  await deliver(ctx, "order.paid", [order], null, "p1");
+  await deliver(ctx, "cart.left", [cart], null, "c1");
+  const later = new Date(Date.now() + MINUTE).toISOString();
+  await deliver(ctx, "order.paid", [{ ...order, at: later, data: { ...order.data, total: { currency: "USD", minor: "1" } } }], "p1", "p2");
+  await deliver(ctx, "cart.left", [{ ...cart, at: later, data: { ...cart.data, lines: [{ name: "Other Hat", quantity: 1, options: "" }] } }], "c1", "c2");
+  assert.equal((await row(ctx, order.id)).news.total.minor, order.data.total.minor);
+  assert.equal((await row(ctx, cart.id)).news.lines[0].name, "Enamel Mug");
+  await run(ctx);
+  assert.equal(ctx.sent.length, 2);
+  assert.match(ctx.sent[0].text, /\$70\.00 USD/);
+  assert.match(ctx.sent[1].text, /Enamel Mug/);
+  assert.equal(ctx.sent[1].text.includes("Other Hat"), false);
+});
+
+test("a shipment email stored before this correction behaviour still sends, and a settled one is not sent again", async () => {
+  const at = new Date().toISOString();
+  const news = {
+    orderId: "order-legacy", number: 1042, test: false, email: "kim@example.test", name: "Kim Lee",
+    carrier: "USPS", tracking: OLD_TRACKING, lines: [{ name: "Smoky Mountain Tee", options: "" }], moreLines: 0,
+  };
+  const waiting = {
+    kind: "shipped", state: "waiting", at, receivedAt: at, updatedAt: at, label: "Order #1042 shipped",
+    masked: "k••••@example.test", tries: 0, nextTry: at, news,
+  };
+  const ctx = store();
+  await ctx.storage.emails.put("order-legacy:shipped", waiting);
+  await run(ctx);
+  assert.equal(ctx.sent.length, 1);
+  assert.equal(ctx.sent[0].to, "kim@example.test");
+  for (const part of parts(ctx.sent[0])) {
+    assert.ok(part.includes(OLD_TRACKING));
+    assert.ok(part.includes(trackLink(OLD_TRACKING)));
+    assert.ok(part.includes("Smoky Mountain Tee"));
+  }
+  assert.equal((await row(ctx, "order-legacy:shipped")).news, undefined);
+
+  const settled = store();
+  const sentAt = new Date().toISOString();
+  await settled.storage.emails.put("order-legacy:shipped", {
+    kind: "shipped", state: "sent", at, receivedAt: at, updatedAt: sentAt, label: "Order #1042 shipped",
+    masked: "k••••@example.test", tries: 1, sentAt,
+  });
+  const corrected = {
+    id: "order-legacy:shipped",
+    at: new Date().toISOString(),
+    data: { ...news, orderId: "order-legacy", shippedAt: new Date().toISOString(), tracking: NEW_TRACKING },
+  };
+  await deliver(settled, "order.shipped", [corrected]);
+  await run(settled);
+  assert.equal(settled.sent.length, 0);
+  const kept = await row(settled, "order-legacy:shipped");
+  assert.equal(kept.state, "sent");
+  assert.equal(kept.news, undefined);
+  assert.equal(await settled.storage.emails.count(), 1);
+
+  for (const state of ["failed", "skipped", "blocked"]) {
+    const prior = store();
+    await prior.storage.emails.put("order-legacy:shipped", {
+      kind: "shipped", state, at, receivedAt: at, updatedAt: at, label: "Order #1042 shipped",
+      masked: "k••••@example.test", tries: 1, reason: "Not sent",
+    });
+    await deliver(prior, "order.shipped", [corrected]);
+    await run(prior);
+    assert.equal(prior.sent.length, 0, state);
+    assert.equal((await row(prior, "order-legacy:shipped")).state, state, state);
+    assert.equal((await row(prior, "order-legacy:shipped")).news, undefined, state);
+  }
+});
+
+test("a corrected TEST shipment still goes to the Administrator once, with the new tracking number", async () => {
+  const ctx = store();
+  const firstAt = new Date(Date.now() - MINUTE).toISOString();
+  const first = shipped({ test: true, carrier: "USPS", tracking: OLD_TRACKING }, firstAt);
+  const secondAt = new Date().toISOString();
+  const second = { id: first.id, at: secondAt, data: { ...first.data, tracking: NEW_TRACKING, shippedAt: secondAt } };
+  await deliver(ctx, "order.shipped", [first]);
+  await deliver(ctx, "order.shipped", [second], "1", "2");
+  const waiting = await row(ctx, first.id);
+  assert.equal(waiting.test, true);
+  assert.equal(waiting.masked, "You (test order)");
+  assert.equal(waiting.news.tracking, NEW_TRACKING);
+  await run(ctx);
+  assert.equal(ctx.sent.length, 1);
+  assert.equal(ctx.sent[0].to, "owner@example.test");
+  assert.ok(ctx.sent[0].subject.startsWith("[Test] "));
+  assert.ok(ctx.sent[0].text.includes(NEW_TRACKING));
+  assert.ok(ctx.sent[0].html.includes(trackLink(NEW_TRACKING)));
+  assert.equal(ctx.sent[0].text.includes(OLD_TRACKING), false);
+});
+
+test("a later shipment that carries no completion field still replaces the waiting tracking number", async () => {
+  const ctx = store();
+  const firstAt = new Date(Date.now() - MINUTE).toISOString();
+  const first = shipped({ carrier: "USPS", tracking: OLD_TRACKING }, firstAt);
+  const { shippedAt: _shippedAt, ...data } = first.data;
+  const secondAt = new Date().toISOString();
+  const second = { id: first.id, at: secondAt, data: { ...data, tracking: NEW_TRACKING } };
+  await deliver(ctx, "order.shipped", [first]);
+  await deliver(ctx, "order.shipped", [second], "1", "2");
+  assert.equal((await row(ctx, first.id)).news.tracking, NEW_TRACKING);
+  await run(ctx);
+  assert.equal(ctx.sent.length, 1);
+  assert.ok(ctx.sent[0].text.includes(NEW_TRACKING));
+  assert.equal(ctx.sent[0].text.includes(OLD_TRACKING), false);
+});
+
+test("a waiting shipment stored before this correction behaviour takes a later tracking number", async () => {
+  const ctx = store();
+  const at = new Date(Date.now() - MINUTE).toISOString();
+  const news = {
+    orderId: "order-legacy", number: 1042, test: false, email: "kim@example.test", name: "Kim Lee",
+    carrier: "USPS", tracking: OLD_TRACKING, lines: [{ name: "Smoky Mountain Tee", options: "" }], moreLines: 0,
+  };
+  await ctx.storage.emails.put("order-legacy:shipped", {
+    kind: "shipped", state: "waiting", at, receivedAt: at, updatedAt: at, label: "Order #1042 shipped",
+    masked: "k••••@example.test", tries: 0, nextTry: at, news,
+  });
+  const shippedAt = new Date().toISOString();
+  await deliver(ctx, "order.shipped", [{
+    id: "order-legacy:shipped", at: shippedAt,
+    data: { ...news, shippedAt, tracking: NEW_TRACKING, lines: [{ productName: "Trail Cap" }], moreLines: 2 },
+  }]);
+  const waiting = await row(ctx, "order-legacy:shipped");
+  assert.equal(waiting.state, "waiting");
+  assert.equal(waiting.receivedAt, at);
+  assert.equal(waiting.tries, 0);
+  assert.equal(waiting.news.tracking, NEW_TRACKING);
+  assert.equal(waiting.news.lines[0].name, "Trail Cap");
+  await run(ctx);
+  assert.equal(ctx.sent.length, 1);
+  for (const part of parts(ctx.sent[0])) {
+    assert.ok(part.includes(NEW_TRACKING));
+    assert.ok(part.includes(trackLink(NEW_TRACKING)));
+    assert.ok(part.includes("Trail Cap"));
+    assert.ok(part.includes("and 2 more items"));
+    assert.equal(part.includes(OLD_TRACKING), false);
+  }
+});
+
+const T1 = "9400 1000 0000 0000 0000 11";
+const T2 = "9400 1000 0000 0000 0000 12";
+const T3 = "9400 1000 0000 0000 0000 13";
+const T4 = "9400 1000 0000 0000 0000 14";
+const T5 = "9400 1000 0000 0000 0000 15";
+const shippedMark = answer => answer.wants.find(want => want.topic === "order.shipped").after;
+
+/** The next three corrections of `tracking` lose the compare-and-set to `plant`. */
+function loseWrites(emails, tracking, plant) {
+  const write = emails.compareAndSet.bind(emails);
+  let losses = 0;
+  emails.compareAndSet = async (id, expected, data) => {
+    if (expected !== null && data?.news?.tracking === tracking && losses < 3) {
+      const current = await emails.getVersioned(id);
+      losses += 1;
+      await plant(write, id, current, losses);
+      return write(id, expected, data);
+    }
+    return write(id, expected, data);
+  };
+  return { restore: () => { emails.compareAndSet = write; }, lost: () => losses };
+}
+
+test("a completion T5 that loses three writes to T2, T3 and T4 is not acknowledged, then the retry keeps T5", async () => {
+  const ctx = store();
+  const opened = Date.now() - 5 * MINUTE;
+  const stamp = step => new Date(opened + step * MINUTE).toISOString();
+  const first = shipped({ carrier: "USPS", tracking: T1 }, stamp(1));
+  const rivals = [
+    { at: stamp(2), tracking: T2 },
+    { at: stamp(3), tracking: T3 },
+    { at: stamp(4), tracking: T4 },
+  ];
+  const correction = {
+    id: first.id,
+    at: stamp(5),
+    data: { ...first.data, tracking: T5, shippedAt: stamp(5), lines: [{ productId: "cap", productName: "Trail Cap" }], moreLines: 0 },
+  };
+  await deliver(ctx, "order.shipped", [first], null, "s1");
+  const waiting = await row(ctx, first.id);
+  assert.equal(waiting.news.tracking, T1);
+  const race = loseWrites(ctx.storage.emails, T5, async (write, id, current, n) => {
+    const rival = rivals[n - 1];
+    await write(id, current.revision, {
+      ...current.value,
+      at: rival.at,
+      updatedAt: rival.at,
+      news: { ...current.value.news, tracking: rival.tracking },
+    });
+  });
+  await refused(deliver(ctx, "order.shipped", [correction], "s1", "s5"), "SHIPMENT_NOT_KEPT");
+  assert.equal(race.lost(), 3);
+  const parked = await row(ctx, first.id);
+  assert.equal(parked.state, "waiting");
+  assert.equal(parked.tries, waiting.tries);
+  assert.equal(parked.receivedAt, waiting.receivedAt);
+  assert.equal(parked.news.tracking, T4);
+  assert.equal(parked.news.lines[0].name, "Smoky Mountain Tee");
+  assert.equal((await call(ctx, { op: "wants" })).wants.find(want => want.topic === "order.shipped").after, "s1");
+  race.restore();
+  assert.deepEqual(await deliver(ctx, "order.shipped", [correction], "s1", "s5"), { courier: 1, saved: 0, moved: true });
+  assert.equal(shippedMark(await call(ctx, { op: "wants" })), "s5");
+  const kept = await row(ctx, first.id);
+  assert.equal(kept.state, "waiting");
+  assert.equal(kept.news.tracking, T5);
+  assert.equal(kept.news.lines[0].name, "Trail Cap");
+  assert.equal(kept.receivedAt, waiting.receivedAt);
+  await run(ctx);
+  assert.equal(ctx.sent.length, 1);
+  for (const part of parts(ctx.sent[0])) {
+    assert.ok(part.includes(T5));
+    assert.ok(part.includes(trackLink(T5)));
+    assert.ok(part.includes("Trail Cap"));
+    assert.equal(part.includes(T4), false);
+    assert.equal(part.includes(T1), false);
+  }
+});
+
+test("three lost writes leave a claimed shipment alone and still acknowledge the batch", async () => {
+  const ctx = store();
+  const opened = Date.now() - 5 * MINUTE;
+  const stamp = step => new Date(opened + step * MINUTE).toISOString();
+  const first = shipped({ carrier: "USPS", tracking: T1 }, stamp(1));
+  const correction = {
+    id: first.id,
+    at: stamp(5),
+    data: { ...first.data, tracking: T5, shippedAt: stamp(5) },
+  };
+  await deliver(ctx, "order.shipped", [first], null, "s1");
+  const race = loseWrites(ctx.storage.emails, T5, async (write, id, current, n) => {
+    if (n < 3) {
+      const at = stamp(n + 1);
+      await write(id, current.revision, {
+        ...current.value, at, updatedAt: at, news: { ...current.value.news, tracking: n === 1 ? T2 : T3 },
+      });
+      return;
+    }
+    const claimed = { ...current.value, state: "sent", sentAt: stamp(4), updatedAt: stamp(4), tries: 1 };
+    delete claimed.news;
+    delete claimed.nextTry;
+    await write(id, current.revision, claimed);
+  });
+  assert.deepEqual(await deliver(ctx, "order.shipped", [correction], "s1", "s5"), { courier: 1, saved: 0, moved: true });
+  assert.equal(race.lost(), 3);
+  const kept = await row(ctx, first.id);
+  assert.equal(kept.state, "sent");
+  assert.equal(kept.news, undefined);
+  assert.equal(JSON.stringify(kept).includes(T5), false);
+  assert.equal(shippedMark(await call(ctx, { op: "wants" })), "s5");
+  race.restore();
+  await run(ctx);
+  assert.equal(ctx.sent.length, 0);
+});
+
+test("the built sandbox keeps a v0.1.0 waiting shipment, a settled shipment, and the owner's settings", async () => {
+  const at = new Date(Date.now() - MINUTE).toISOString();
+  const news = {
+    orderId: "order-legacy", number: 1042, test: false, email: "kim@example.test", name: "Kim Lee",
+    carrier: "USPS", tracking: OLD_TRACKING, lines: [{ name: "Smoky Mountain Tee", options: "" }], moreLines: 0,
+  };
+  const styling = { logo: "m-logo", colour: "#123456", footer: "Write to the store." };
+  const ctx = store();
+  await ctx.storage.emails.put("order-legacy:shipped", {
+    kind: "shipped", state: "waiting", at, receivedAt: at, updatedAt: at, label: "Order #1042 shipped",
+    masked: "k••••@example.test", tries: 0, nextTry: at, news,
+  });
+  await ctx.storage.emails.put("order-settled:shipped", {
+    kind: "shipped", state: "sent", at, receivedAt: at, updatedAt: at, label: "Order #1042 shipped",
+    masked: "k••••@example.test", tries: 1, sentAt: at,
+  });
+  await ctx.kv.set("state:shipping-on", true);
+  await ctx.kv.set("state:cart-mode", "ticked");
+  await ctx.kv.set("state:styling", styling);
+  await ctx.kv.set("courier:after:dinkus-commerce:order.paid", "paid-mark");
+  const shippedAt = new Date().toISOString();
+  const corrected = tracking => ({
+    orderId: "order-legacy", number: 1042, test: false, email: "kim@example.test", name: "Kim Lee",
+    carrier: "USPS", tracking, shippedAt, lines: [{ productName: "Trail Cap" }], moreLines: 0,
+  });
+  assert.deepEqual(await deliver(ctx, "order.shipped", [{ id: "order-legacy:shipped", at: shippedAt, data: corrected(NEW_TRACKING) }], null, "s1"), { courier: 1, saved: 0, moved: true });
+  const dropped = "9400 1000 0000 0000 0000 99";
+  assert.deepEqual(await deliver(ctx, "order.shipped", [{
+    id: "order-settled:shipped", at: shippedAt, data: { ...corrected(dropped), orderId: "order-settled" },
+  }], "s1", "s2"), { courier: 1, saved: 0, moved: true });
+  const waiting = await row(ctx, "order-legacy:shipped");
+  assert.equal(waiting.state, "waiting");
+  assert.equal(waiting.receivedAt, at);
+  assert.equal(waiting.tries, 0);
+  assert.equal(waiting.news.tracking, NEW_TRACKING);
+  const settled = await row(ctx, "order-settled:shipped");
+  assert.equal(settled.state, "sent");
+  assert.equal(settled.news, undefined);
+  assert.equal(JSON.stringify(settled).includes(dropped), false);
+  await run(ctx);
+  assert.equal(ctx.sent.length, 1);
+  assert.equal(ctx.sent[0].to, "kim@example.test");
+  for (const part of parts(ctx.sent[0])) {
+    assert.ok(part.includes(NEW_TRACKING));
+    assert.ok(part.includes("Write to the store."));
+    assert.equal(part.includes(dropped), false);
+    assert.equal(part.includes(OLD_TRACKING), false);
+  }
+  assert.ok(ctx.sent[0].html.includes("#123456"));
+  assert.ok(ctx.sent[0].html.includes("m-logo"));
+  assert.equal(await ctx.kv.get("state:shipping-on"), true);
+  assert.equal(await ctx.kv.get("state:cart-mode"), "ticked");
+  assert.deepEqual(await ctx.kv.get("state:styling"), styling);
+  const wants = await call(ctx, { op: "wants" });
+  assert.equal(wants.wants.find(want => want.topic === "order.paid").after, "paid-mark");
+  assert.equal(wants.wants.find(want => want.topic === "order.shipped").after, "s2");
+  assert.equal((await row(ctx, "order-settled:shipped")).state, "sent");
+  assert.equal(await ctx.storage.emails.count(), 2);
 });
