@@ -240,12 +240,14 @@ export async function ownerAddress(ctx: PluginContext): Promise<string | null> {
 /** How every email looks today, from the owner's styling and the store's own addresses. */
 export async function look(ctx: PluginContext): Promise<Look> {
   const style = await styling(ctx);
+  // A logo can be deleted in Media without updating the saved styling.
+  const logo = style.logo ? await ctx.media?.get(style.logo).catch(() => null) : null;
   const home = ctx.url("/");
   let host = "";
   try { host = new URL(home).host; } catch { /* a site that does not know its address: the run refuses to send */ }
   return {
     ...style, store: ctx.site.name || host || "Our store", trackOrder: ctx.url("/track-order"),
-    logoUrl: style.logo ? ctx.url(`/_emdash/api/plugins/${encodeURIComponent(ctx.plugin.id)}/logo?v=${encodeURIComponent(style.logo)}`) : null,
+    logoUrl: logo ? ctx.url(`/_emdash/api/plugins/${encodeURIComponent(ctx.plugin.id)}/logo?v=${encodeURIComponent(logo.id)}`) : null,
   };
 }
 
