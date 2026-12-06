@@ -15,7 +15,11 @@ class PluginRouteError extends Error {
 }
 
 export const COURIER = 1;
-const BATCH = 50;
+// A delivery uses three bookmark/visit calls plus one write per new item. A shipment
+// correction can also read and replace the saved row. Ask for batches that fit the
+// Cloudflare sandbox's 30-call default, with room left over for the bookmark.
+const BATCH = 25;
+const SHIPMENT_BATCH = 8;
 const MAX_ITEMS = 100;
 const LAST_VISIT = "courier:last-visit";
 const LAST_NEWS = "courier:last-news";
@@ -40,9 +44,9 @@ export async function courierInbox(route: SandboxedRouteContext, ctx: PluginCont
   if (input.op === "wants") {
     await ctx.kv.set(LAST_VISIT, new Date().toISOString());
     const wants = [];
-    for (const topic of Object.keys(TOPICS)) {
+    for (const [topic, kind] of Object.entries(TOPICS)) {
       const after = await ctx.kv.get<unknown>(bookmark(topic));
-      wants.push({ from: SENDER, topic, after: typeof after === "string" ? after : null, limit: BATCH });
+      wants.push({ from: SENDER, topic, after: typeof after === "string" ? after : null, limit: kind === "shipped" ? SHIPMENT_BATCH : BATCH });
     }
     return { courier: COURIER, wants };
   }
