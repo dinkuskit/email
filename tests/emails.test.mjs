@@ -127,6 +127,45 @@ test("a shipping confirmation carries the carrier, the tracking number and the c
   assert.match(email.text, /^Smoky Mountain Tee$/m, "a shipped line without a quantity shows none");
 });
 
+test("postal service names only get a USPS link when they identify USPS", async () => {
+  const cases = [
+    ["USPS Ground Advantage", "tools.usps.com"],
+    ["United States Postal Service", "tools.usps.com"],
+    ["U.S. Postal Service", "tools.usps.com"],
+    ["US Postal Service", "tools.usps.com"],
+    ["UPS Ground", "www.ups.com"],
+    ["FedEx Ground", "www.fedex.com"],
+    ["DHL Express", "www.dhl.com"],
+    ["Royal Mail (UK Postal Service)", null],
+    ["Postal Service", null],
+    ["XUSPS Local", null],
+  ];
+  for (const [carrier, domain] of cases) {
+    const ctx = store();
+    const item = shipped({ carrier, tracking: "1234 5678", lines: [{ productId: "mug", productName: "Ceramic Mug", quantity: 1 }] });
+    await deliver(ctx, "order.shipped", [item]);
+    await run(ctx);
+    assert.equal(ctx.sent.length, 1, carrier);
+    const [email] = ctx.sent;
+    assert.ok(email.text.includes(`Carrier: ${carrier}`));
+    assert.match(email.text, /Tracking number: 1234 5678/);
+    assert.match(email.html, /Tracking number: 1234 5678/);
+    const link = new URL(email.text.match(/^(?:Track your package|View your order): (https:\/\/\S+)$/m)[1]);
+    assert.ok(email.html.includes(`href="${link.href.replaceAll("&", "&#38;")}"`));
+    if (domain) {
+      assert.equal(link.hostname, domain, carrier);
+      assert.match(email.html, /Track your package/);
+      assert.match(email.text, /Track your package: https:\/\//);
+      assert.ok(link.search.includes("12345678"));
+    } else {
+      assert.equal(link.href, "https://store.example.test/track-order", carrier);
+      assert.match(email.html, /View your order/);
+      assert.match(email.text, /View your order: https:\/\/store\.example\.test\/track-order/);
+      assert.doesNotMatch(email.html + email.text, /tools\.usps\.com/);
+    }
+  }
+});
+
 test("a shipped line that carries its quantity shows it, and dropped lines are counted", async () => {
   const ctx = store();
   await deliver(ctx, "order.shipped", [shipped({ lines: [{ productId: "tee", productName: "Smoky Mountain Tee", quantity: 2 }], moreLines: 1 })]);
