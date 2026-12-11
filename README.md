@@ -28,6 +28,8 @@ What exists:
 | `POST courier/inbox` | The store's courier only; refuses any signed-in caller | Built to the [courier's doors](https://github.com/dinkuskit/courier/blob/main/docs/doors.md). Wants `order.paid`, `order.shipped` and `cart.left` from `dinkus-commerce`, each from its own bookmark. |
 | `GET logo` | Public | The logo the owner picked, read from Media each time; 404 when none. |
 
+Courier fetches news in pages and resumes each topic from its saved bookmark. Shipping pages are smaller because a correction to a waiting email can read and replace the existing record.
+
 The news shapes are Commerce's (`order.paid` data: `orderId, number, test, email, name, shipTo, lines[{name, options, quantity, unitPrice}], moreLines, subtotal, discount, shipping, tax, total`, where `tax` is null or absent when untaxed; `order.shipped` adds `number, test, carrier, tracking`; `cart.left`: `email, ticked, link, stopLink, lines, moreLines`). An item out of shape is kept as "Not sent" and never emailed.
 
 ## Install type
