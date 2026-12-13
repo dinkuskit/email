@@ -32,9 +32,9 @@ function lineTotal(line: Line): Money | null {
 const itemText = (line: Line) => `${line.quantity ? `${line.quantity} × ` : ""}${line.name}${line.options ? ` (${line.options})` : ""}`;
 const more = (count: number) => (count > 0 ? `and ${count} more item${count === 1 ? "" : "s"}` : "");
 
-/** Carrier tracking pages, for the carriers US stores ship with. Any other carrier shows the number alone. */
+/** Known carrier tracking pages. An unknown carrier keeps the tracking number and the store order link. */
 const TRACKERS: [RegExp, string][] = [
-  [/usps|postal service/i, "https://tools.usps.com/go/TrackConfirmAction?tLabels="],
+  [/\b(?:usps|(?:united states|u\.?s\.?)\s+postal service)\b/i, "https://tools.usps.com/go/TrackConfirmAction?tLabels="],
   [/\bups\b/i, "https://www.ups.com/track?tracknum="],
   [/fedex/i, "https://www.fedex.com/fedextrack/?trknbr="],
   [/dhl/i, "https://www.dhl.com/us-en/home/tracking/tracking-express.html?submit=1&tracking-id="],
