@@ -30,6 +30,10 @@ function interaction(input: unknown): Interaction | null {
 
 const header = (text: string): Block => ({ type: "header", text });
 const context = (text: string): Block => ({ type: "context", text });
+function isWebUrl(value: string): boolean {
+  if (!/^https?:\/\//i.test(value)) return false;
+  try { return !!new URL(value).hostname; } catch { return false; }
+}
 const section = (text: string): Block => ({ type: "section", text });
 const cursorOf = (value: unknown) => {
   const cursor = typeof value === "object" && value !== null ? (value as { cursor?: unknown }).cursor : value;
@@ -101,14 +105,9 @@ export function page(ctx: PluginContext, v: View, toast?: Toast): BlockResponse 
 
   // Without a public site address, ctx.url returns a relative path. Block Kit rejects it as an external link.
   const settingsUrl = ctx.url("/_emdash/admin/settings/email");
-  let settings: Block = context("Open Settings > Email from the admin sidebar.");
-  if (/^https?:\/\//i.test(settingsUrl)) {
-    try {
-      // The sandbox exposes the URL constructor, but not URL.canParse.
-      new URL(settingsUrl);
-      settings = { type: "actions", elements: [{ type: "link", label: "Open Settings > Email", target: { kind: "external", url: settingsUrl } }] };
-    } catch { /* Keep the sidebar hint if the address is invalid. */ }
-  }
+  const settings: Block = isWebUrl(settingsUrl)
+    ? { type: "actions", elements: [{ type: "link", label: "Open Settings > Email", target: { kind: "external", url: settingsUrl } }] }
+    : context("Open Settings > Email from the admin sidebar.");
   blocks.push({ type: "divider" }, header("How your emails are sent"),
     section(v.noSender ? "Sender: none set up." : "Sender: the one picked in Settings > Email."),
     settings, courierBlock(v.courier));
@@ -203,7 +202,11 @@ export async function storeEmailsAdmin(route: SandboxedRouteContext, ctx: Plugin
     case "sample": {
       if (!ctx.email) return draw({ message: "No email sender is set up. Set one up in Settings > Email first.", type: "error" });
       try {
-        await ctx.email.send({ to: user.email, ...sampleOrder(await look(ctx)) });
+        const looks = await look(ctx);
+        if (!isWebUrl(looks.trackOrder)) {
+          return draw({ message: "Sample not sent. Set the Site URL in Settings > General. If you just set it, restart the site and retry.", type: "error" });
+        }
+        await ctx.email.send({ to: user.email, ...sampleOrder(looks) });
       } catch {
         return draw({ message: "Your email sender did not take the sample. Check Settings > Email.", type: "error" });
       }
