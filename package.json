@@ -15,8 +15,8 @@
   ],
   "scripts": {
     "build": "emdash-plugin validate && emdash-plugin build && node scripts/check-registry-bundle.mjs",
-    "typecheck": "tsc --noEmit",
-    "test": "npm run build && node --test tests/*.test.mjs"
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "npm run build && node --test tests/*.test.mjs && tsc -p tsconfig.test.json && node --test .tmp/email-tests/tests/render-compliance.test.js"
   },
   "devDependencies": {
     "@emdash-cms/blocks": "1.7.1",

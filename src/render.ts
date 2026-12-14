@@ -1,5 +1,5 @@
 import type { Address, CartNews, Line, Money, OrderNews, ShippedNews } from "./news.js";
-import type { Styling } from "./settings.js";
+import { COLOUR, COLOUR_DEFAULT, type Styling } from "./settings.js";
 
 /**
  * The three emails, each as simple HTML with its styles written inline and a plain-text copy
@@ -15,7 +15,41 @@ export interface Look extends Styling {
 }
 export interface Message { subject: string; text: string; html: string }
 
-const escape = (value: string) => value.replace(/[&<>"']/g, mark => `&#${mark.charCodeAt(0)};`);
+const escape = (value: string) => value.replace(/[&<>"'\u0000-\u001f\u007f]/g, mark => `&#${mark.charCodeAt(0)};`);
+
+/** One line, for a subject or a name. A control character would start a second mail header. */
+function singleLine(value: string): string {
+  return value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/ {2,}/g, " ").trim();
+}
+
+/** An http(s) address with no user or password. A `javascript:` or `data:` link is left out. */
+function webUrl(value: string): string | null {
+  if (value === "" || /[\u0000-\u001f\u007f\s]/.test(value)) return null;
+  try {
+    const url = new URL(value);
+    if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username !== "" || url.password !== "") return null;
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+/** The saved button colour, or the default when the value is not six hex digits. */
+function cssColour(colour: string): string {
+  return COLOUR.test(colour) ? colour.toLowerCase() : COLOUR_DEFAULT;
+}
+
+/** Names, links and the button colour as they are safe to put in a header or an attribute. */
+function shown(look: Look): Look {
+  return {
+    ...look,
+    store: singleLine(look.store) || "Our store",
+    footer: singleLine(look.footer),
+    colour: cssColour(look.colour),
+    logoUrl: look.logoUrl === null ? null : webUrl(look.logoUrl),
+    trackOrder: webUrl(look.trackOrder) ?? "",
+  };
+}
 
 /** "$1,234.56" for US dollars; other currencies read "1,234.56 EUR". */
 export function price(money: Money): string {
@@ -29,7 +63,10 @@ function lineTotal(line: Line): Money | null {
   return line.unitPrice ? { currency: line.unitPrice.currency, minor: (BigInt(line.unitPrice.minor) * BigInt(line.quantity ?? 1)).toString() } : null;
 }
 
-const itemText = (line: Line) => `${line.quantity ? `${line.quantity} × ` : ""}${line.name}${line.options ? ` (${line.options})` : ""}`;
+const itemText = (line: Line) => {
+  const name = singleLine(line.name), options = singleLine(line.options);
+  return `${line.quantity ? `${line.quantity} × ` : ""}${name}${options ? ` (${options})` : ""}`;
+};
 const more = (count: number) => (count > 0 ? `and ${count} more item${count === 1 ? "" : "s"}` : "");
 
 /** Carrier tracking pages, for the carriers US stores ship with. Any other carrier shows the number alone. */
@@ -46,7 +83,11 @@ export function trackingLink(carrier: string | null, tracking: string | null): s
   return found ? found[1] + encodeURIComponent(tracking.replace(/\s+/g, "")) : null;
 }
 
-const addressLines = (to: Address) => [to.name, to.line1, to.line2, [to.city, [to.region, to.postalCode].filter(Boolean).join(" ")].join(", "), to.country === "US" ? "" : to.country].filter(Boolean) as string[];
+const addressLines = (to: Address) => {
+  const line = (value: string | undefined) => singleLine(value ?? "");
+  const country = to.country === "US" ? "" : line(to.country);
+  return [line(to.name), line(to.line1), line(to.line2), [line(to.city), [line(to.region), line(to.postalCode)].filter(Boolean).join(" ")].join(", "), country].filter(Boolean);
+};
 
 const FONT = "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif";
 const MUTED = "color:#6b6b6b";
@@ -63,9 +104,11 @@ function whiteContrast(colour: string): number {
 
 /** The frame every email shares: logo or store name, the body, the footer line and the store's name. */
 function frame(look: Look, title: string, body: string): string {
-  const head = look.logoUrl
-    ? `<img src="${escape(look.logoUrl)}" alt="${escape(look.store)}" style="display:block;max-width:180px;max-height:60px;border:0">`
-    : `<div style="font-size:20px;font-weight:700;color:${whiteContrast(look.colour) >= 4.5 ? look.colour : INK}">${escape(look.store)}</div>`;
+  const colour = cssColour(look.colour);
+  const logo = look.logoUrl === null ? null : webUrl(look.logoUrl);
+  const head = logo
+    ? `<img src="${escape(logo)}" alt="${escape(look.store)}" style="display:block;max-width:180px;max-height:60px;border:0">`
+    : `<div style="font-size:20px;font-weight:700;color:${whiteContrast(colour) >= 4.5 ? colour : INK}">${escape(look.store)}</div>`;
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${escape(title)}</title></head>` +
     `<body style="margin:0;padding:0;background:#f4f4f4;${FONT}">` +
     `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f4f4"><tr><td align="center" style="padding:24px 12px">` +
@@ -78,11 +121,14 @@ function frame(look: Look, title: string, body: string): string {
 const heading = (words: string) => `<h1 style="margin:24px 0 8px;font-size:22px;line-height:1.3">${escape(words)}</h1>`;
 const paragraph = (words: string) => `<p style="margin:0 0 20px">${escape(words)}</p>`;
 function button(look: Look, label: string, href: string): string {
-  const contrast = whiteContrast(look.colour);
+  const target = webUrl(href);
+  if (!target) return "";
+  const colour = cssColour(look.colour);
+  const contrast = whiteContrast(colour);
   // Keep the chosen fill. If white misses AA, black meets it on that fill.
   const text = contrast >= 4.5 ? WHITE : "#000000";
   const border = contrast < 3 ? ";border:1px solid #000000" : "";
-  return `<p style="margin:0 0 24px"><a href="${escape(href)}" style="display:inline-block;background:${look.colour};color:${text};text-decoration:none;font-weight:600;padding:12px 20px;border-radius:6px${border}">${escape(label)}</a></p>`;
+  return `<p style="margin:0 0 24px"><a href="${escape(target)}" style="display:inline-block;background:${colour};color:${text};text-decoration:none;font-weight:600;padding:12px 20px;border-radius:6px${border}">${escape(label)}</a></p>`;
 }
 const row = (left: string, right: string, strong = false) =>
   `<tr><td style="padding:8px 0;border-top:1px solid #e6e6e6${strong ? ";font-weight:700;font-size:17px" : ""}">${left}</td>` +
@@ -109,10 +155,14 @@ function itemsText(lines: Line[], moreLines: number, priced: boolean): string[] 
 const orderName = (number: number | null) => (number === null ? "your order" : `order #${number}`);
 const Title = (words: string) => words.charAt(0).toUpperCase() + words.slice(1);
 
-/** The order confirmation (store-emails-plugin-20261122 item 1), like Shopify's. */
+/**
+ * The order confirmation (store-emails-plugin-20261122 item 1), like Shopify's.
+ * Transactional, so it has no unsubscribe line: that header belongs on marketing mail.
+ */
 export function orderConfirmation(look: Look, order: OrderNews, test = false): Message {
+  look = shown(look);
   const name = orderName(order.number), mark = test ? "[Test] " : "";
-  const subject = `${mark}${Title(name)} confirmed`;
+  const subject = singleLine(`${mark}${Title(name)} confirmed`);
   const sums: [string, Money | null][] = [["Subtotal", order.subtotal], ["Discount", order.discount && order.discount.minor !== "0" ? { ...order.discount, minor: order.discount.minor.startsWith("-") ? order.discount.minor : `-${order.discount.minor}` } : null], ["Shipping", order.shipping], ["Sales tax", order.tax && order.tax.minor !== "0" ? order.tax : null]];
   const totals = sums.filter((pair): pair is [string, Money] => pair[1] !== null);
   const total = `${price(order.total)}${order.total.currency === "USD" ? " USD" : ""}`;
@@ -121,11 +171,11 @@ export function orderConfirmation(look: Look, order: OrderNews, test = false): M
     (test ? paragraph("This is a TEST order, so this email went to you instead of the shopper.") : "") +
     heading("Thank you for your order!") + paragraph(lead) + button(look, "View your order", look.trackOrder) +
     `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:0 0 24px">` +
-    itemsHtml(order.lines, order.moreLines, true) + totals.map(([label, money]) => row(label, escape(price(money)))).join("") + row("Total", escape(total), true) + `</table>` +
+    itemsHtml(order.lines, order.moreLines, true) + totals.map(([label, money]) => row(escape(label), escape(price(money)))).join("") + row(escape("Total"), escape(total), true) + `</table>` +
     (order.shipTo ? `<p style="margin:0 0 4px;font-weight:700">Shipping to</p><p style="margin:0">${addressLines(order.shipTo).map(escape).join("<br>")}</p>` : ""));
   const text = [
     ...(test ? ["This is a TEST order, so this email went to you instead of the shopper.", ""] : []),
-    "Thank you for your order!", "", lead, "", `View your order: ${look.trackOrder}`, "",
+    "Thank you for your order!", "", lead, ...(look.trackOrder ? ["", `View your order: ${look.trackOrder}`] : []), "",
     ...itemsText(order.lines, order.moreLines, true), "",
     ...totals.map(([label, money]) => `${label}: ${price(money)}`), `Total: ${total}`,
     ...(order.shipTo ? ["", "Shipping to", ...addressLines(order.shipTo)] : []),
@@ -134,12 +184,15 @@ export function orderConfirmation(look: Look, order: OrderNews, test = false): M
   return { subject, text, html };
 }
 
-/** The shipping confirmation (item 2), with the carrier and tracking number when the owner gave them. */
+/** The shipping confirmation (item 2). Transactional, with the carrier and tracking number when the owner gave them. */
 export function shippingConfirmation(look: Look, order: ShippedNews, test = false): Message {
+  look = shown(look);
   const name = orderName(order.number), mark = test ? "[Test] " : "";
-  const subject = `${mark}${Title(name)} is on its way`;
-  const link = trackingLink(order.carrier, order.tracking);
-  const facts = [order.carrier ? `Carrier: ${order.carrier}` : "", order.tracking ? `Tracking number: ${order.tracking}` : ""].filter(Boolean);
+  const subject = singleLine(`${mark}${Title(name)} is on its way`);
+  const carrier = order.carrier ? singleLine(order.carrier) : "";
+  const tracking = order.tracking ? singleLine(order.tracking) : "";
+  const link = webUrl(trackingLink(carrier || null, tracking || null) ?? "");
+  const facts = [carrier ? `Carrier: ${carrier}` : "", tracking ? `Tracking number: ${tracking}` : ""].filter(Boolean);
   const lead = `Good news: ${name} has shipped.`;
   const html = frame(look, subject,
     (test ? paragraph("This is a TEST order, so this email went to you instead of the shopper.") : "") +
@@ -150,7 +203,7 @@ export function shippingConfirmation(look: Look, order: ShippedNews, test = fals
   const text = [
     ...(test ? ["This is a TEST order, so this email went to you instead of the shopper.", ""] : []),
     "Your order is on its way", "", lead, ...(facts.length ? ["", ...facts] : []), "",
-    link ? `Track your package: ${link}` : `View your order: ${look.trackOrder}`, "",
+    ...(link ? [`Track your package: ${link}`] : look.trackOrder ? [`View your order: ${look.trackOrder}`] : []), "",
     ...itemsText(order.lines, order.moreLines, false), "", look.footer, look.store,
   ].join("\n");
   return { subject, text, html };
@@ -159,19 +212,23 @@ export function shippingConfirmation(look: Look, order: ShippedNews, test = fals
 /**
  * The abandoned-cart email (item 3). Its stop link is in both parts: CAN-SPAM wants a way out of every
  * commercial email, and the template's Cloudflare guard finds the cart email by it (store-email-sender-20261122).
+ * EmDash's sender accepts no List-Unsubscribe header, so this link is the unsubscribe that actually goes out.
  */
 export function cartReminder(look: Look, cart: CartNews): Message {
-  const subject = `You left something in your cart at ${look.store}`;
+  look = shown(look);
+  const back = webUrl(cart.link);
+  const stopLink = webUrl(cart.stopLink);
+  const subject = singleLine(`You left something in your cart at ${look.store}`);
   const lead = `You started checking out at ${look.store} but didn't finish. Your cart is saved.`;
   const stop = "Don't want cart reminder emails?";
   const html = frame(look, subject,
-    heading("You left something in your cart") + paragraph(lead) + button(look, "Return to your cart", cart.link) +
+    heading("You left something in your cart") + paragraph(lead) + (back ? button(look, "Return to your cart", back) : "") +
     (cart.lines ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:0 0 24px">${itemsHtml(cart.lines, cart.moreLines, false)}</table>` : "") +
-    `<p style="margin:0;font-size:13px;${MUTED}">${escape(stop)} <a href="${escape(cart.stopLink)}" style="${MUTED}">Stop these emails</a>.</p>`);
+    (stopLink ? `<p style="margin:0;font-size:13px;${MUTED}">${escape(stop)} <a href="${escape(stopLink)}" style="${MUTED}">Stop these emails</a>.</p>` : ""));
   const text = [
-    "You left something in your cart", "", lead, "", `Return to your cart: ${cart.link}`, "",
+    "You left something in your cart", "", lead, ...(back ? ["", `Return to your cart: ${back}`] : []), "",
     ...(cart.lines ? [...itemsText(cart.lines, cart.moreLines, false), ""] : []),
-    `${stop} Stop these emails: ${cart.stopLink}`, "", look.footer, look.store,
+    ...(stopLink ? [`${stop} Stop these emails: ${stopLink}`] : []), "", look.footer, look.store,
   ].join("\n");
   return { subject, text, html };
 }
@@ -185,5 +242,5 @@ export function sampleOrder(look: Look): Message {
     lines: [{ name: "Sample T-shirt", options: "Size: M · Colour: Black", quantity: 2, unitPrice: usd("2400") }, { name: "Sample mug", options: "", quantity: 1, unitPrice: usd("1600") }],
     moreLines: 0, subtotal: usd("6400"), discount: null, shipping: usd("600"), tax: null, total: usd("7000"),
   });
-  return { ...message, subject: `[Sample] ${message.subject}` };
+  return { ...message, subject: singleLine(`[Sample] ${message.subject}`) };
 }
