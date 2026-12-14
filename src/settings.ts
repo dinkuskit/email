@@ -32,7 +32,7 @@ export async function styling(ctx: PluginContext): Promise<Styling> {
   return {
     logo: typeof value.logo === "string" && value.logo ? value.logo : null,
     colour: typeof value.colour === "string" && COLOUR.test(value.colour) ? value.colour.toLowerCase() : COLOUR_DEFAULT,
-    footer: typeof value.footer === "string" && value.footer.length <= FOOTER_MAX ? value.footer : FOOTER_DEFAULT,
+    footer: typeof value.footer === "string" && value.footer.length <= FOOTER_MAX && !/[\u0000-\u001f\u007f-\u009f]/.test(value.footer) ? value.footer : FOOTER_DEFAULT,
   };
 }
 
