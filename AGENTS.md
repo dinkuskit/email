@@ -1,71 +1,29 @@
 # Agent Contract
 
-This repository owns DinkusKit Store emails: the order confirmation, the
-shipping confirmation and the abandoned-cart email for DinkusKit Commerce stores
-on EmDash, sent from the store's own email sender. Keep it generic: site copy,
-customer data, branding, credentials, and production configuration do not
-belong here.
+Public repository for `@dinkuskit/email` — order confirmation, shipping confirmation, and abandoned-cart emails for DinkusKit Commerce stores on EmDash, sent from the store's own email sender. Assume every committed byte is public; never commit site copy, customer data, branding, credentials, or production config.
 
-## Direction and decisions
+Org vision, roadmap, and contribution rules: https://github.com/dinkuskit/.github (product decisions live in `dinkuskit/dinkuskit` `.grilltrack/`: `store-email-sender-20261122`, `store-emails-plugin-20261122`, `store-email-styling-20261122`).
 
-Read the organization [vision](https://github.com/dinkuskit/.github/blob/main/VISION.md)
-and [scope and planning](https://github.com/dinkuskit/.github/blob/main/ROADMAP.md).
-The decisions this plugin builds are recorded in the GrillTrack ledger of
-[dinkuskit/dinkuskit](https://github.com/dinkuskit/dinkuskit): `store-email-sender-20261122`,
-`store-emails-plugin-20261122` and `store-email-styling-20261122`. A product,
-API or data-model change needs a ledger entry the owner approves before it is
-built. Use the installed `emdash-commerce` skill for material product or
-architecture questions.
+## Verify first
 
-## Running GrillTrack
+Requires Node `>=24.15.0 <25` (`.nvmrc`: `24.22.0`). Run before pushing:
 
-Run `./scripts/agent-skills` first; it installs the pinned SaariusSkills
-skills into ignored `.cursor/skills/`. Only the GrillTrack CLI changes a
-`.grilltrack/` directory; never edit it by hand.
+```sh
+npm ci --ignore-scripts
+npm run typecheck
+npm test
+```
 
-In Claude Code cloud sessions `.claude/hooks/session-start.sh` checks Node
-against `.nvmrc` and runs `npm ci`, then reports anything missing; read that
-report before running project scripts.
+`npm test` runs `npm run build` (`emdash-plugin validate && emdash-plugin build && node scripts/check-registry-bundle.mjs`, enforcing the 128 KiB per-file Registry limit and exact capabilities/routes) and `node --test tests/*.test.mjs`.
 
-## Boundary
+## Hard boundaries & traps
 
-- DinkusKit Commerce owns orders, carts, the checkout tick box, the stop list
-  and the cart link. Store emails never writes any of them. It hears Commerce's
-  news (`order.paid`, `order.shipped`, `cart.left`) only through the store's
-  courier, at its private `courier/inbox` route (`src/inbox.ts`), which refuses
-  every signed-in caller. Do not read Commerce's data directly or assume
-  cross-plugin access ([plugin communication rule](https://github.com/dinkuskit/dinkuskit/blob/main/docs/plugin-communication.md),
-  [courier doors](https://github.com/dinkuskit/courier/blob/main/docs/doors.md)).
-- A shopper's address goes to the store's own email sender (`ctx.email`) and
-  nowhere else. A record keeps what an email needs only while it waits; once
-  settled only the log line stays (masked address, label, result), and log
-  lines are deleted after 90 days. Never keep a cart link or stop link after
-  the email is settled.
-- Review request and reminder emails belong to DinkusKit Reviews, not here.
-- The cart email must carry its stop link (`/cart/c/...&stop=1`) in both the
-  text and HTML parts: the store template's Cloudflare guard finds it by that
-  link, and refuses it with an error starting `MARKETING_BLOCKED:`.
-- Images live in the store's Media library. The logo is kept by its Media id
-  and served to mail apps by the public `logo` route, read from Media each
-  time; never copy or hardcode an image.
-- Admin screens are Block Kit only. No React admin. Every email is simple HTML
-  with inline styles plus a plain-text copy, with no tracking pixels.
-- The plugin is Registry-enabled and sandboxed. It asks for a capability, a
-  network host or a public route only when a recorded decision needs one;
-  `scripts/check-registry-bundle.mjs` fails the build otherwise.
-
-## Develop
-
-Run `npm ci --ignore-scripts`, `npm run typecheck` and `npm test` before
-pushing. `npm test` builds the plugin, runs the official Registry packaging
-with its 128 KiB per-file limit, then runs the tests against the built bundle.
-
-`.github/workflows/clawsweeper-dispatch.yml` sends non-draft pull requests to
-`main` for a ClawSweeper review. It does nothing until the repository variable
-`CLAWSWEEPER_SPARK_ENABLED` is `true` and the review runner has enrolled this
-repository.
+- **Cross-plugin boundary**: Commerce owns orders, carts, checkout opt-in, stop list, and cart links. Never write them or read Commerce data directly; receive `order.paid`, `order.shipped`, and `cart.left` only via private `courier/inbox` (`src/inbox.ts`, `plugins:manage`), which refuses every signed-in caller. Review emails belong to DinkusKit Reviews, not here.
+- **Privacy & retention**: Send shopper addresses only to `ctx.email` (the store's own sender). Keep email payload fields only while pending; once settled, retain only the masked log line (purged after 90 days) and never retain cart or stop links.
+- **Cart stop-link guard**: Abandoned-cart emails must include the stop link (`/cart/c/...&stop=1`) in both plain-text and HTML parts; the store template's Cloudflare guard rejects messages without it (`MARKETING_BLOCKED:`).
+- **Media, admin & format**: Keep store logos in Media by ID and serve them via the single public `logo` route read from Media on demand; never copy or hardcode images. Admin UI is Block Kit only (no React admin). Emails are inline-style HTML + plain text with no tracking pixels.
+- **Registry sandbox**: No `allowedHosts`; exact capabilities are `email:send`, `users:read`, `media:read`, `media:bytes:read`; exact public route is `logo` (`scripts/check-registry-bundle.mjs` fails otherwise). Any product, API, capability, or data-model change requires an approved GrillTrack ledger entry first — never hand-edit `.grilltrack/`.
 
 ## Gates
 
-Do not publish to npm, list in the EmDash Registry, deploy, merge, or change a
-live store without the owner's explicit approval.
+Automated review (`clawsweeper-dispatch.yml` / Spark-2 OpenClaw) is evidence, not merge authority. Never publish to npm or the EmDash Registry, deploy, merge, or modify a live store without explicit owner approval.
