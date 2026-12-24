@@ -15,7 +15,8 @@ export interface Look extends Styling {
 }
 export interface Message { subject: string; text: string; html: string }
 
-const escape = (value: string) => value.replace(/[&<>"']/g, mark => `&#${mark.charCodeAt(0)};`);
+const MARKS: Record<string, string> = { "&": "&#38;", "<": "&#60;", ">": "&#62;", '"': "&#34;", "'": "&#39;" };
+const escape = (value: string) => value.replace(/[&<>"']/g, mark => MARKS[mark]!);
 
 /** "$1,234.56" for US dollars; other currencies read "1,234.56 EUR". */
 export function price(money: Money): string {
