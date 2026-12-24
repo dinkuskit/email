@@ -1,6 +1,6 @@
 {
   "name": "@dinkuskit/email",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Order, shipping and abandoned-cart emails for DinkusKit stores on EmDash, sent from the store's own address",
   "type": "module",
   "engines": {
