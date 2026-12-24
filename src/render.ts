@@ -23,7 +23,9 @@ const escape = (value: string) => value.replace(/[&<>"']/g, mark => MARKS[mark]!
 /** "$1,234.56" for US dollars; other currencies read "1,234.56 EUR". */
 export function price(money: Money): string {
   const negative = money.minor.startsWith("-"), digits = money.minor.replace("-", "").padStart(3, "0");
-  const whole = digits.slice(0, -2).replace(/^0+(?=\d)/, "").replace(/\B(?=(\d{3})+(?!\d))/g, ","), amount = `${whole}.${digits.slice(-2)}`;
+  let whole = digits.slice(0, -2).replace(/^0+(?=\d)/, "");
+  for (let comma = whole.length - 3; comma > 0; comma -= 3) whole = `${whole.slice(0, comma)},${whole.slice(comma)}`;
+  const amount = `${whole}.${digits.slice(-2)}`;
   return (negative ? "-" : "") + (money.currency === "USD" ? `$${amount}` : `${amount} ${money.currency}`);
 }
 
