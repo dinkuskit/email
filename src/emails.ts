@@ -1,6 +1,6 @@
 import type { PluginContext } from "emdash/plugin";
 import { cartNews, orderNews, shippedNews, type CartNews, type Kind, type OrderNews, type ShippedNews } from "./news.js";
-import { cartReminder, orderConfirmation, shippingConfirmation, type Look, type Message } from "./render.js";
+import { cartReminder, orderConfirmation, shippingConfirmation, whiteContrast, type Look, type Message } from "./render.js";
 import { cartMode, shippingOn, styling } from "./settings.js";
 
 /**
@@ -246,7 +246,7 @@ export async function look(ctx: PluginContext): Promise<Look> {
   let host = "";
   try { host = new URL(home).host; } catch { /* a site that does not know its address: the run refuses to send */ }
   return {
-    ...style, store: ctx.site.name || host || "Our store", trackOrder: ctx.url("/track-order"),
+    ...style, store: ctx.site.name || host || "Our store", trackOrder: ctx.url("/track-order"), contrast: whiteContrast(style.colour),
     logoUrl: logo ? ctx.url(`/_emdash/api/plugins/${encodeURIComponent(ctx.plugin.id)}/logo?v=${encodeURIComponent(logo.id)}`) : null,
   };
 }
