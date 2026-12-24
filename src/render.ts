@@ -55,6 +55,8 @@ const addressLines = (to: Address) => [to.name, to.line1, to.line2, [to.city, [t
 
 const FONT = "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif";
 const MUTED = "color:#6b6b6b";
+const TABLE = `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="`;
+const TEST_NOTE = "This is a TEST order, so this email went to you instead of the shopper.";
 const WHITE = "#ffffff", INK = "#1a1a1a";
 
 /** WCAG contrast against the white email card for a saved six-digit sRGB colour. */
@@ -73,8 +75,8 @@ function frame(look: Look, title: string, body: string): string {
     : `<div style="font-size:20px;font-weight:700;color:${look.contrast >= 4.5 ? look.colour : INK}">${escape(look.store)}</div>`;
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${escape(title)}</title></head>` +
     `<body style="margin:0;padding:0;background:#f4f4f4;${FONT}">` +
-    `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f4f4"><tr><td align="center" style="padding:24px 12px">` +
-    `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background:#ffffff;border-radius:8px"><tr><td style="padding:32px;color:#1a1a1a;font-size:15px;line-height:1.5">` +
+    `${TABLE}background:#f4f4f4"><tr><td align="center" style="padding:24px 12px">` +
+    `${TABLE}max-width:560px;background:#ffffff;border-radius:8px"><tr><td style="padding:32px;color:#1a1a1a;font-size:15px;line-height:1.5">` +
     `${head}${body}` +
     `<p style="margin:32px 0 0;text-align:center;font-size:13px;${MUTED}">${look.footer ? `${escape(look.footer)}<br>` : ""}${escape(look.store)}</p>` +
     `</td></tr></table></td></tr></table></body></html>`;
@@ -120,13 +122,13 @@ export function orderConfirmation(look: Look, order: OrderNews, test = false): M
   const items = itemRows(order.lines, order.moreLines, true);
   const lead = `We've got ${name} and will email you again when it ships.`;
   const html = frame(look, subject,
-    (test ? paragraph("This is a TEST order, so this email went to you instead of the shopper.") : "") +
+    (test ? paragraph(TEST_NOTE) : "") +
     heading("Thank you for your order!") + paragraph(lead) + button(look, "View your order", look.trackOrder) +
-    `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:0 0 24px">` +
+    `${TABLE}border-collapse:collapse;margin:0 0 24px">` +
     items.html + totals.map(([label, money]) => row(label, escape(price(money)))).join("") + row("Total", escape(total), true) + `</table>` +
     (order.shipTo ? `<p style="margin:0 0 4px;font-weight:700">Shipping to</p><p style="margin:0">${addressLines(order.shipTo).map(escape).join("<br>")}</p>` : ""));
   const text = [
-    ...(test ? ["This is a TEST order, so this email went to you instead of the shopper.", ""] : []),
+    ...(test ? [TEST_NOTE, ""] : []),
     "Thank you for your order!", "", lead, "", `View your order: ${look.trackOrder}`, "",
     items.text,
     ...totals.map(([label, money]) => `${label}: ${price(money)}`), `Total: ${total}`,
@@ -145,13 +147,13 @@ export function shippingConfirmation(look: Look, order: ShippedNews, test = fals
   const items = itemRows(order.lines, order.moreLines, false);
   const lead = `Good news: ${name} has shipped.`;
   const html = frame(look, subject,
-    (test ? paragraph("This is a TEST order, so this email went to you instead of the shopper.") : "") +
+    (test ? paragraph(TEST_NOTE) : "") +
     heading("Your order is on its way") + paragraph(lead) +
     (facts.length ? `<p style="margin:0 0 20px">${facts.map(escape).join("<br>")}</p>` : "") +
     button(look, link ? "Track your package" : "View your order", link ?? look.trackOrder) +
-    `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:0 0 8px">${items.html}</table>`);
+    `${TABLE}border-collapse:collapse;margin:0 0 8px">${items.html}</table>`);
   const text = [
-    ...(test ? ["This is a TEST order, so this email went to you instead of the shopper.", ""] : []),
+    ...(test ? [TEST_NOTE, ""] : []),
     "Your order is on its way", "", lead, ...(facts.length ? ["", ...facts] : []), "",
     link ? `Track your package: ${link}` : `View your order: ${look.trackOrder}`, "",
     items.text, look.footer, look.store,
@@ -170,7 +172,7 @@ export function cartReminder(look: Look, cart: CartNews): Message {
   const stop = "Don't want cart reminder emails?";
   const html = frame(look, subject,
     heading("You left something in your cart") + paragraph(lead) + button(look, "Return to your cart", cart.link) +
-    (items ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:0 0 24px">${items.html}</table>` : "") +
+    (items ? `${TABLE}border-collapse:collapse;margin:0 0 24px">${items.html}</table>` : "") +
     `<p style="margin:0;font-size:13px;${MUTED}">${escape(stop)} <a href="${escape(cart.stopLink)}" style="${MUTED}">Stop these emails</a>.</p>`);
   const text = [
     "You left something in your cart", "", lead, "", `Return to your cart: ${cart.link}`, "",
