@@ -88,22 +88,19 @@ const row = (left: string, right: string, strong = false) =>
   `<tr><td style="padding:8px 0;border-top:1px solid #e6e6e6${strong ? ";font-weight:700;font-size:17px" : ""}">${left}</td>` +
   `<td align="right" style="padding:8px 0;border-top:1px solid #e6e6e6;white-space:nowrap${strong ? ";font-weight:700;font-size:17px" : ""}">${right}</td></tr>`;
 
-function itemsHtml(lines: Line[], moreLines: number, priced: boolean): string {
-  const rows = lines.map(line => {
-    const total = priced ? lineTotal(line) : null;
-    return row(escape(itemText(line)), total ? escape(price(total)) : "");
-  });
-  if (moreLines > 0) rows.push(row(`<span style="${MUTED}">${escape(more(moreLines))}</span>`, ""));
-  return rows.join("");
-}
-
-function itemsText(lines: Line[], moreLines: number, priced: boolean): string[] {
-  const rows = lines.map(line => {
-    const total = priced ? lineTotal(line) : null;
-    return total ? `${itemText(line)}  ${price(total)}` : itemText(line);
-  });
-  if (moreLines > 0) rows.push(more(moreLines));
-  return rows;
+/** The item rows of both parts, built in one pass so each line's words and total are worked out once. */
+function itemRows(lines: Line[], moreLines: number, priced: boolean): { html: string; text: string } {
+  let html = "", text = "";
+  for (const line of lines) {
+    const words = itemText(line), money = priced ? lineTotal(line) : null, total = money ? price(money) : "";
+    html += row(escape(words), escape(total));
+    text += total ? `${words}  ${total}\n` : `${words}\n`;
+  }
+  if (moreLines > 0) {
+    html += row(`<span style="${MUTED}">${escape(more(moreLines))}</span>`, "");
+    text += `${more(moreLines)}\n`;
+  }
+  return { html, text };
 }
 
 const orderName = (number: number | null) => (number === null ? "your order" : `order #${number}`);
@@ -116,17 +113,18 @@ export function orderConfirmation(look: Look, order: OrderNews, test = false): M
   const sums: [string, Money | null][] = [["Subtotal", order.subtotal], ["Discount", order.discount && order.discount.minor !== "0" ? { ...order.discount, minor: order.discount.minor.startsWith("-") ? order.discount.minor : `-${order.discount.minor}` } : null], ["Shipping", order.shipping], ["Sales tax", order.tax && order.tax.minor !== "0" ? order.tax : null]];
   const totals = sums.filter((pair): pair is [string, Money] => pair[1] !== null);
   const total = `${price(order.total)}${order.total.currency === "USD" ? " USD" : ""}`;
+  const items = itemRows(order.lines, order.moreLines, true);
   const lead = `We've got ${name} and will email you again when it ships.`;
   const html = frame(look, subject,
     (test ? paragraph("This is a TEST order, so this email went to you instead of the shopper.") : "") +
     heading("Thank you for your order!") + paragraph(lead) + button(look, "View your order", look.trackOrder) +
     `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:0 0 24px">` +
-    itemsHtml(order.lines, order.moreLines, true) + totals.map(([label, money]) => row(label, escape(price(money)))).join("") + row("Total", escape(total), true) + `</table>` +
+    items.html + totals.map(([label, money]) => row(label, escape(price(money)))).join("") + row("Total", escape(total), true) + `</table>` +
     (order.shipTo ? `<p style="margin:0 0 4px;font-weight:700">Shipping to</p><p style="margin:0">${addressLines(order.shipTo).map(escape).join("<br>")}</p>` : ""));
   const text = [
     ...(test ? ["This is a TEST order, so this email went to you instead of the shopper.", ""] : []),
     "Thank you for your order!", "", lead, "", `View your order: ${look.trackOrder}`, "",
-    ...itemsText(order.lines, order.moreLines, true), "",
+    items.text,
     ...totals.map(([label, money]) => `${label}: ${price(money)}`), `Total: ${total}`,
     ...(order.shipTo ? ["", "Shipping to", ...addressLines(order.shipTo)] : []),
     "", look.footer, look.store,
@@ -140,18 +138,19 @@ export function shippingConfirmation(look: Look, order: ShippedNews, test = fals
   const subject = `${mark}${Title(name)} is on its way`;
   const link = trackingLink(order.carrier, order.tracking);
   const facts = [order.carrier ? `Carrier: ${order.carrier}` : "", order.tracking ? `Tracking number: ${order.tracking}` : ""].filter(Boolean);
+  const items = itemRows(order.lines, order.moreLines, false);
   const lead = `Good news: ${name} has shipped.`;
   const html = frame(look, subject,
     (test ? paragraph("This is a TEST order, so this email went to you instead of the shopper.") : "") +
     heading("Your order is on its way") + paragraph(lead) +
     (facts.length ? `<p style="margin:0 0 20px">${facts.map(escape).join("<br>")}</p>` : "") +
     button(look, link ? "Track your package" : "View your order", link ?? look.trackOrder) +
-    `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:0 0 8px">${itemsHtml(order.lines, order.moreLines, false)}</table>`);
+    `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:0 0 8px">${items.html}</table>`);
   const text = [
     ...(test ? ["This is a TEST order, so this email went to you instead of the shopper.", ""] : []),
     "Your order is on its way", "", lead, ...(facts.length ? ["", ...facts] : []), "",
     link ? `Track your package: ${link}` : `View your order: ${look.trackOrder}`, "",
-    ...itemsText(order.lines, order.moreLines, false), "", look.footer, look.store,
+    items.text, look.footer, look.store,
   ].join("\n");
   return { subject, text, html };
 }
@@ -163,14 +162,15 @@ export function shippingConfirmation(look: Look, order: ShippedNews, test = fals
 export function cartReminder(look: Look, cart: CartNews): Message {
   const subject = `You left something in your cart at ${look.store}`;
   const lead = `You started checking out at ${look.store} but didn't finish. Your cart is saved.`;
+  const items = cart.lines && itemRows(cart.lines, cart.moreLines, false);
   const stop = "Don't want cart reminder emails?";
   const html = frame(look, subject,
     heading("You left something in your cart") + paragraph(lead) + button(look, "Return to your cart", cart.link) +
-    (cart.lines ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:0 0 24px">${itemsHtml(cart.lines, cart.moreLines, false)}</table>` : "") +
+    (items ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:0 0 24px">${items.html}</table>` : "") +
     `<p style="margin:0;font-size:13px;${MUTED}">${escape(stop)} <a href="${escape(cart.stopLink)}" style="${MUTED}">Stop these emails</a>.</p>`);
   const text = [
     "You left something in your cart", "", lead, "", `Return to your cart: ${cart.link}`, "",
-    ...(cart.lines ? [...itemsText(cart.lines, cart.moreLines, false), ""] : []),
+    ...(items ? [items.text] : []),
     `${stop} Stop these emails: ${cart.stopLink}`, "", look.footer, look.store,
   ].join("\n");
   return { subject, text, html };
