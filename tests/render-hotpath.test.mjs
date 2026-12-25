@@ -39,7 +39,8 @@ test("order email escapes HTML marks, formats grouped USD and non-USD prices, an
 
 test("shipping confirmation and cart reminder render multi-line items and share per-run contrast across multiple emails", async () => {
   const ctx = store();
-  await ctx.kv.set("settings:v1", { colour: "#101827", footer: "Thanks!", cartMode: "on", shippingOn: true });
+  await ctx.kv.set("state:cart-mode", "ticked");
+  await ctx.kv.set("state:styling", { logo: null, colour: "#101827", footer: "Thanks!" });
   await deliver(ctx, "order.shipped", [
     shipped({ lines: [{ productId: "p1", productName: "Cedar Tee" }, { productId: "p2", productName: "Enamel Mug" }], moreLines: 2 }),
   ]);
