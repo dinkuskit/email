@@ -1,5 +1,5 @@
 import type { Address, CartNews, Line, Money, OrderNews, ShippedNews } from "./news.js";
-import { COLOUR, COLOUR_DEFAULT, type Styling } from "./settings.js";
+import type { Styling } from "./settings.js";
 
 /**
  * The three emails, each as simple HTML with its styles written inline and a plain-text copy
@@ -25,33 +25,24 @@ function singleLine(value: string): string {
   return value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/ {2,}/g, " ").trim();
 }
 
-/** An http(s) address with no user or password. A `javascript:` or `data:` link is left out. */
+/** An http(s) address with no user or password, encoded via URL. A `javascript:` or `data:` link is left out. */
 function webUrl(value: string): string | null {
-  if (value === "" || /[\u0000-\u001f\u007f\s]/.test(value)) return null;
+  if (value === "" || /[\u0000-\u001f\u007f]/.test(value)) return null;
   try {
     const url = new URL(value);
     if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username !== "" || url.password !== "") return null;
-    return value;
+    return url.href;
   } catch {
     return null;
   }
 }
 
-/** The saved button colour, or the default when the value is not six hex digits. */
-function cssColour(colour: string): string {
-  return COLOUR.test(colour) ? colour.toLowerCase() : COLOUR_DEFAULT;
-}
-
-/** Names, links and the button colour as they are safe to put in a header or an attribute. */
+/** Names and links as they are safe to put in a header or an attribute. Colour stays owned by `styling`. */
 function shown(look: Look): Look {
-  const colour = cssColour(look.colour);
-  const contrast = colour === look.colour.toLowerCase() && Number.isFinite(look.contrast) ? look.contrast : whiteContrast(colour);
   return {
     ...look,
     store: singleLine(look.store) || "Our store",
     footer: singleLine(look.footer),
-    colour,
-    contrast,
     logoUrl: look.logoUrl === null ? null : webUrl(look.logoUrl),
     trackOrder: webUrl(look.trackOrder) ?? "",
   };

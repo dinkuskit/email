@@ -52,7 +52,7 @@ function shipment(extra: Partial<ShippedNews> = {}): ShippedNews {
     name: "Kim Lee",
     carrier: "USPS",
     tracking: "9400 1000 0000 0000 0000 00",
-    lines: [{ name: "Smoky Mountain Tee", options: "" }],
+    lines: [{ name: "Pine Trail Tee", options: "" }],
     moreLines: 0,
     ...extra,
   };
@@ -121,7 +121,6 @@ test("hostile order text cannot break out of the HTML, and the plain-text copy k
   const message = orderConfirmation(look({
     store: "Camp\r\nBcc: evil@example.test",
     footer: "Hi\r\nBcc: evil@example.test",
-    colour: `#ff00ff"><script>alert(1)</script>`,
     trackOrder: "javascript:alert(1)",
     logoUrl: "data:text/html,<script>alert(1)</script>",
   }), order({
@@ -133,8 +132,6 @@ test("hostile order text cannot break out of the HTML, and the plain-text copy k
   assert.doesNotMatch(message.html, /<script|<img|javascript:|data:text/i);
   assert.doesNotMatch(message.text, /javascript:|data:text|\r/);
   assert.match(message.html, /&#60;img src=x onerror=alert\(1\)&#62;/);
-  assert.match(message.html, /color:#2f5d3a">/);
-  assert.equal(message.html.includes("#ff00ff"), false);
   assert.match(message.text, /<img src=x onerror=alert\(1\)>/);
   assert.match(message.text, /12 Pine & "Oak"/);
   assert.equal(message.text.includes("&#38;"), false);
@@ -183,4 +180,16 @@ test("a cart link that is not http(s) is left out of both parts", () => {
   assert.match(message.html, /&#60;\/title&#62;&#60;script&#62;/);
   assert.match(message.text, /<img src=x onerror=alert\(1\)>/);
   assert.match(message.text, /<\/title><script>alert\(1\)<\/script>/);
+});
+
+test("cart links accepted with internal spaces keep both the return and mandatory stop links", () => {
+  const link = "https://store.example.test/cart/c/cap1?key=secret1&note=gift wrap";
+  const stopLink = `${link}&stop=1`;
+  const encodedLink = "https://store.example.test/cart/c/cap1?key=secret1&note=gift%20wrap";
+  const encodedStop = `${encodedLink}&stop=1`;
+  const message = cartReminder(look(), cart({ link, stopLink }));
+  assert.equal(message.text.includes(encodedLink), true);
+  assert.equal(message.text.includes(encodedStop), true);
+  assert.equal(hrefs(message.html).includes(encodedLink), true);
+  assert.equal(hrefs(message.html).includes(encodedStop), true);
 });
