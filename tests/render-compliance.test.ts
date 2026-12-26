@@ -182,14 +182,17 @@ test("a cart link that is not http(s) is left out of both parts", () => {
   assert.match(message.text, /<\/title><script>alert\(1\)<\/script>/);
 });
 
-test("cart links accepted with internal spaces keep both the return and mandatory stop links", () => {
-  const link = "https://store.example.test/cart/c/cap1?key=secret1&note=gift wrap";
-  const stopLink = `${link}&stop=1`;
-  const encodedLink = "https://store.example.test/cart/c/cap1?key=secret1&note=gift%20wrap";
-  const encodedStop = `${encodedLink}&stop=1`;
-  const message = cartReminder(look(), cart({ link, stopLink }));
-  assert.equal(message.text.includes(encodedLink), true);
-  assert.equal(message.text.includes(encodedStop), true);
-  assert.equal(hrefs(message.html).includes(encodedLink), true);
-  assert.equal(hrefs(message.html).includes(encodedStop), true);
+test("cart links accepted by cartNews with spaces or userinfo keep both the return and mandatory stop links", () => {
+  for (const [link, encodedLink] of [
+    ["https://store.example.test/cart/c/cap1?key=secret1&note=gift wrap", "https://store.example.test/cart/c/cap1?key=secret1&note=gift%20wrap"],
+    ["https://guest@store.example.test/cart/c/cap1?key=secret1", "https://guest@store.example.test/cart/c/cap1?key=secret1"],
+  ] as const) {
+    const stopLink = `${link}&stop=1`;
+    const encodedStop = `${encodedLink}&stop=1`;
+    const message = cartReminder(look(), cart({ link, stopLink }));
+    assert.equal(message.text.includes(encodedLink), true, link);
+    assert.equal(message.text.includes(encodedStop), true, link);
+    assert.equal(hrefs(message.html).includes(encodedLink), true, link);
+    assert.equal(hrefs(message.html).includes(encodedStop), true, link);
+  }
 });

@@ -25,12 +25,12 @@ function singleLine(value: string): string {
   return value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/ {2,}/g, " ").trim();
 }
 
-/** An http(s) address with no user or password, encoded via URL. A `javascript:` or `data:` link is left out. */
+/** An http(s) address, normalized via URL. A `javascript:` or `data:` link is left out. */
 function webUrl(value: string): string | null {
   if (value === "" || /[\u0000-\u001f\u007f]/.test(value)) return null;
   try {
     const url = new URL(value);
-    if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username !== "" || url.password !== "") return null;
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
     return url.href;
   } catch {
     return null;
