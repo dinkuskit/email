@@ -1,9 +1,8 @@
 {
   "name": "@dinkuskit/email",
-  "version": "0.2.0",
+  "version": "0.2.3",
   "description": "Order, shipping and abandoned-cart emails for DinkusKit stores on EmDash, sent from the store's own address",
   "type": "module",
-  "private": true,
   "engines": {
     "node": ">=24.15.0 <25"
   },
@@ -19,10 +18,10 @@
     "test": "npm run build && node --test tests/*.test.mjs && tsc -p tsconfig.test.json && node --test .tmp/email-tests/tests/render-compliance.test.js"
   },
   "devDependencies": {
-    "@emdash-cms/blocks": "1.7.1",
+    "@emdash-cms/blocks": "1.8.0",
     "@emdash-cms/plugin-cli": "0.13.9",
     "@emdash-cms/plugin-types": "0.6.1",
-    "emdash": "1.7.1",
+    "emdash": "1.8.0",
     "typescript": "6.0.3"
   },
   "license": "MIT",
@@ -30,15 +29,23 @@
     "type": "git",
     "url": "git+https://github.com/dinkuskit/email.git"
   },
+  "homepage": "https://github.com/dinkuskit/email#readme",
+  "bugs": {
+    "url": "https://github.com/dinkuskit/email/issues"
+  },
+  "keywords": ["emdash", "emdash-plugin", "dinkuskit", "email", "transactional-email"],
   "main": "./dist/index.mjs",
   "exports": {
     ".": {
       "types": "./dist/index.d.mts",
       "default": "./dist/index.mjs"
     },
-    "./sandbox": "./dist/plugin.mjs"
+    "./sandbox": {
+      "types": "./dist/plugin.d.mts",
+      "default": "./dist/plugin.mjs"
+    }
   },
   "peerDependencies": {
-    "emdash": "1.7.1"
+    "emdash": "1.8.0"
   }
 }

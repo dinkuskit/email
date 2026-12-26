@@ -2,11 +2,25 @@
 
 The emails a shopper gets about an order or a cart, for [DinkusKit Commerce](https://github.com/dinkuskit/commerce) stores on [EmDash](https://emdashcms.com), sent from the store's own address.
 
-## Status
+## Status and installation
 
-Version 0.1.0 is set up to publish to the EmDash Registry as `dinkus-email`; the owner approved publishing on 2026-11-23. It needs two pieces from outside this repository: Commerce's courier news (`order.paid`, `cart.left`, and carrier and tracking on `order.shipped`, with its send-time cart stop check), which first ships in a Commerce 0.9.0 release, and the store template's courier timer and Cloudflare sender with its cart-email guard. Until a store has both, it sends none of these emails.
+Store emails 0.2.3 is available from the EmDash Registry and npm. Choose one installation method:
 
-What exists:
+- **EmDash admin:** Install **DinkusKit Store emails** (`dinkus-email`) from the Registry.
+- **Store configuration:** Run `npm install @dinkuskit/email`, then add the package's default export to your existing EmDash `sandboxed` array:
+
+```js
+import email from "@dinkuskit/email";
+
+emdash({
+  // Keep the rest of your store configuration.
+  sandboxed: [email],
+});
+```
+
+Both methods run the plugin in a sandbox. To receive order and cart events, use DinkusKit Commerce 0.9.0 or later and run the [store courier](https://github.com/dinkuskit/courier#add-it-to-a-store) once a minute. Choose a sender in **Settings > Email**, then open **Store emails** to send a sample. Abandoned cart emails require an SMTP sender.
+
+## Features
 
 - An EmDash Registry plugin, `dinkus-email` ("DinkusKit Store emails"), sandboxed, Block Kit only. It asks for four capabilities and no network host:
   - `email:send` hands each email to the store's own sender, the one picked in EmDash's Settings > Email.
@@ -32,10 +46,6 @@ Courier fetches news in pages and resumes each topic from its saved bookmark. Sh
 
 The news shapes are Commerce's (`order.paid` data: `orderId, number, test, email, name, shipTo, lines[{name, options, quantity, unitPrice}], moreLines, subtotal, discount, shipping, tax, total`, where `tax` is null or absent when untaxed; `order.shipped` adds `number, test, carrier, tracking`; `cart.left`: `email, ticked, link, stopLink, lines, moreLines`). An item out of shape is kept as "Not sent" and never emailed.
 
-## Install type
-
-Registry only, sandboxed. The listing copy is in `docs/registry-listing/` and its artwork in `assets/listing/`.
-
 ## Develop
 
 Node 24 (`.nvmrc`).
@@ -50,4 +60,4 @@ npm test
 
 ## Release
 
-`.github/workflows/release.yml` publishes to the EmDash Registry when a `vX.Y.Z` tag matching `package.json`'s version is pushed (Run workflow on the tag retries). It runs the checks, prepares the bundle with the pinned `emdash-plugin release prepare`, signs its build provenance, publishes with the pinned EmDash release-action (listing images included), waits up to 30 minutes for the owner's approval at releases.emdashcms.com, and passes only when the Registry record carries exactly the prepared bundle. The service accepts releases only from a public repository. [`docs/proof/registry-release-authority/`](docs/proof/registry-release-authority/) shows how the service binds a release to the approved repository and workflow, and checks that authority again before it writes.
+`.github/workflows/release.yml` publishes to the EmDash Registry and then mirrors the verified tag to npm when a `vX.Y.Z` tag matching `package.json`'s version is pushed (Run workflow on the tag retries). It runs the checks, prepares the bundle with the pinned `emdash-plugin release prepare`, signs its build provenance, publishes with the pinned EmDash release-action (listing images included), waits up to 30 minutes for the owner's approval at releases.emdashcms.com, and passes only when the Registry record carries exactly the prepared bundle. The service accepts releases only from a public repository. [`docs/proof/registry-release-authority/`](docs/proof/registry-release-authority/) shows how the service binds a release to the approved repository and workflow, and checks that authority again before it writes.

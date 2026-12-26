@@ -12,10 +12,13 @@ export interface Look extends Styling {
   logoUrl: string | null;
   /** The store's order lookup page. */
   trackOrder: string;
+  /** How white text reads on the owner's colour (`whiteContrast`), worked out once for every email of a run. */
+  contrast: number;
 }
 export interface Message { subject: string; text: string; html: string }
 
-const escape = (value: string) => value.replace(/[&<>"'\u0000-\u001f\u007f]/g, mark => `&#${mark.charCodeAt(0)};`);
+const MARKS: Record<string, string> = { "&": "&#38;", "<": "&#60;", ">": "&#62;", '"': "&#34;", "'": "&#39;" };
+const escape = (value: string) => value.replace(/[&<>"'\u0000-\u001f\u007f]/g, mark => MARKS[mark] ?? `&#${mark.charCodeAt(0)};`);
 
 /** One line, for a subject or a name. A control character would start a second mail header. */
 function singleLine(value: string): string {
@@ -41,11 +44,14 @@ function cssColour(colour: string): string {
 
 /** Names, links and the button colour as they are safe to put in a header or an attribute. */
 function shown(look: Look): Look {
+  const colour = cssColour(look.colour);
+  const contrast = colour === look.colour.toLowerCase() && Number.isFinite(look.contrast) ? look.contrast : whiteContrast(colour);
   return {
     ...look,
     store: singleLine(look.store) || "Our store",
     footer: singleLine(look.footer),
-    colour: cssColour(look.colour),
+    colour,
+    contrast,
     logoUrl: look.logoUrl === null ? null : webUrl(look.logoUrl),
     trackOrder: webUrl(look.trackOrder) ?? "",
   };
@@ -54,7 +60,9 @@ function shown(look: Look): Look {
 /** "$1,234.56" for US dollars; other currencies read "1,234.56 EUR". */
 export function price(money: Money): string {
   const negative = money.minor.startsWith("-"), digits = money.minor.replace("-", "").padStart(3, "0");
-  const whole = digits.slice(0, -2).replace(/^0+(?=\d)/, "").replace(/\B(?=(\d{3})+(?!\d))/g, ","), amount = `${whole}.${digits.slice(-2)}`;
+  let whole = digits.slice(0, -2).replace(/^0+(?=\d)/, "");
+  for (let comma = whole.length - 3; comma > 0; comma -= 3) whole = `${whole.slice(0, comma)},${whole.slice(comma)}`;
+  const amount = `${whole}.${digits.slice(-2)}`;
   return (negative ? "-" : "") + (money.currency === "USD" ? `$${amount}` : `${amount} ${money.currency}`);
 }
 
@@ -91,10 +99,12 @@ const addressLines = (to: Address) => {
 
 const FONT = "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif";
 const MUTED = "color:#6b6b6b";
+const TABLE = `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="`;
+const TEST_NOTE = "This is a TEST order, so this email went to you instead of the shopper.";
 const WHITE = "#ffffff", INK = "#1a1a1a";
 
 /** WCAG contrast against the white email card for a saved six-digit sRGB colour. */
-function whiteContrast(colour: string): number {
+export function whiteContrast(colour: string): number {
   const linear = (start: number) => {
     const value = Number.parseInt(colour.slice(start, start + 2), 16) / 255;
     return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
@@ -104,15 +114,13 @@ function whiteContrast(colour: string): number {
 
 /** The frame every email shares: logo or store name, the body, the footer line and the store's name. */
 function frame(look: Look, title: string, body: string): string {
-  const colour = cssColour(look.colour);
-  const logo = look.logoUrl === null ? null : webUrl(look.logoUrl);
-  const head = logo
-    ? `<img src="${escape(logo)}" alt="${escape(look.store)}" style="display:block;max-width:180px;max-height:60px;border:0">`
-    : `<div style="font-size:20px;font-weight:700;color:${whiteContrast(colour) >= 4.5 ? colour : INK}">${escape(look.store)}</div>`;
+  const head = look.logoUrl
+    ? `<img src="${escape(look.logoUrl)}" alt="${escape(look.store)}" style="display:block;max-width:180px;max-height:60px;border:0">`
+    : `<div style="font-size:20px;font-weight:700;color:${look.contrast >= 4.5 ? look.colour : INK}">${escape(look.store)}</div>`;
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${escape(title)}</title></head>` +
     `<body style="margin:0;padding:0;background:#f4f4f4;${FONT}">` +
-    `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f4f4"><tr><td align="center" style="padding:24px 12px">` +
-    `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background:#ffffff;border-radius:8px"><tr><td style="padding:32px;color:#1a1a1a;font-size:15px;line-height:1.5">` +
+    `${TABLE}background:#f4f4f4"><tr><td align="center" style="padding:24px 12px">` +
+    `${TABLE}max-width:560px;background:#ffffff;border-radius:8px"><tr><td style="padding:32px;color:#1a1a1a;font-size:15px;line-height:1.5">` +
     `${head}${body}` +
     `<p style="margin:32px 0 0;text-align:center;font-size:13px;${MUTED}">${look.footer ? `${escape(look.footer)}<br>` : ""}${escape(look.store)}</p>` +
     `</td></tr></table></td></tr></table></body></html>`;
@@ -123,33 +131,28 @@ const paragraph = (words: string) => `<p style="margin:0 0 20px">${escape(words)
 function button(look: Look, label: string, href: string): string {
   const target = webUrl(href);
   if (!target) return "";
-  const colour = cssColour(look.colour);
-  const contrast = whiteContrast(colour);
   // Keep the chosen fill. If white misses AA, black meets it on that fill.
-  const text = contrast >= 4.5 ? WHITE : "#000000";
-  const border = contrast < 3 ? ";border:1px solid #000000" : "";
-  return `<p style="margin:0 0 24px"><a href="${escape(target)}" style="display:inline-block;background:${colour};color:${text};text-decoration:none;font-weight:600;padding:12px 20px;border-radius:6px${border}">${escape(label)}</a></p>`;
+  const text = look.contrast >= 4.5 ? WHITE : "#000000";
+  const border = look.contrast < 3 ? ";border:1px solid #000000" : "";
+  return `<p style="margin:0 0 24px"><a href="${escape(target)}" style="display:inline-block;background:${look.colour};color:${text};text-decoration:none;font-weight:600;padding:12px 20px;border-radius:6px${border}">${escape(label)}</a></p>`;
 }
 const row = (left: string, right: string, strong = false) =>
   `<tr><td style="padding:8px 0;border-top:1px solid #e6e6e6${strong ? ";font-weight:700;font-size:17px" : ""}">${left}</td>` +
   `<td align="right" style="padding:8px 0;border-top:1px solid #e6e6e6;white-space:nowrap${strong ? ";font-weight:700;font-size:17px" : ""}">${right}</td></tr>`;
 
-function itemsHtml(lines: Line[], moreLines: number, priced: boolean): string {
-  const rows = lines.map(line => {
-    const total = priced ? lineTotal(line) : null;
-    return row(escape(itemText(line)), total ? escape(price(total)) : "");
-  });
-  if (moreLines > 0) rows.push(row(`<span style="${MUTED}">${escape(more(moreLines))}</span>`, ""));
-  return rows.join("");
-}
-
-function itemsText(lines: Line[], moreLines: number, priced: boolean): string[] {
-  const rows = lines.map(line => {
-    const total = priced ? lineTotal(line) : null;
-    return total ? `${itemText(line)}  ${price(total)}` : itemText(line);
-  });
-  if (moreLines > 0) rows.push(more(moreLines));
-  return rows;
+/** The item rows of both parts, built in one pass so each line's words and total are worked out once. */
+function itemRows(lines: Line[], moreLines: number, priced: boolean): { html: string; text: string } {
+  let html = "", text = "";
+  for (const line of lines) {
+    const words = itemText(line), money = priced ? lineTotal(line) : null, total = money ? price(money) : "";
+    html += row(escape(words), escape(total));
+    text += total ? `${words}  ${total}\n` : `${words}\n`;
+  }
+  if (moreLines > 0) {
+    html += row(`<span style="${MUTED}">${escape(more(moreLines))}</span>`, "");
+    text += `${more(moreLines)}\n`;
+  }
+  return { html, text };
 }
 
 const orderName = (number: number | null) => (number === null ? "your order" : `order #${number}`);
@@ -166,17 +169,18 @@ export function orderConfirmation(look: Look, order: OrderNews, test = false): M
   const sums: [string, Money | null][] = [["Subtotal", order.subtotal], ["Discount", order.discount && order.discount.minor !== "0" ? { ...order.discount, minor: order.discount.minor.startsWith("-") ? order.discount.minor : `-${order.discount.minor}` } : null], ["Shipping", order.shipping], ["Sales tax", order.tax && order.tax.minor !== "0" ? order.tax : null]];
   const totals = sums.filter((pair): pair is [string, Money] => pair[1] !== null);
   const total = `${price(order.total)}${order.total.currency === "USD" ? " USD" : ""}`;
+  const items = itemRows(order.lines, order.moreLines, true);
   const lead = `We've got ${name} and will email you again when it ships.`;
   const html = frame(look, subject,
-    (test ? paragraph("This is a TEST order, so this email went to you instead of the shopper.") : "") +
+    (test ? paragraph(TEST_NOTE) : "") +
     heading("Thank you for your order!") + paragraph(lead) + button(look, "View your order", look.trackOrder) +
-    `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:0 0 24px">` +
-    itemsHtml(order.lines, order.moreLines, true) + totals.map(([label, money]) => row(escape(label), escape(price(money)))).join("") + row(escape("Total"), escape(total), true) + `</table>` +
+    `${TABLE}border-collapse:collapse;margin:0 0 24px">` +
+    items.html + totals.map(([label, money]) => row(escape(label), escape(price(money)))).join("") + row("Total", escape(total), true) + `</table>` +
     (order.shipTo ? `<p style="margin:0 0 4px;font-weight:700">Shipping to</p><p style="margin:0">${addressLines(order.shipTo).map(escape).join("<br>")}</p>` : ""));
   const text = [
-    ...(test ? ["This is a TEST order, so this email went to you instead of the shopper.", ""] : []),
+    ...(test ? [TEST_NOTE, ""] : []),
     "Thank you for your order!", "", lead, ...(look.trackOrder ? ["", `View your order: ${look.trackOrder}`] : []), "",
-    ...itemsText(order.lines, order.moreLines, true), "",
+    items.text,
     ...totals.map(([label, money]) => `${label}: ${price(money)}`), `Total: ${total}`,
     ...(order.shipTo ? ["", "Shipping to", ...addressLines(order.shipTo)] : []),
     "", look.footer, look.store,
@@ -193,18 +197,19 @@ export function shippingConfirmation(look: Look, order: ShippedNews, test = fals
   const tracking = order.tracking ? singleLine(order.tracking) : "";
   const link = webUrl(trackingLink(carrier || null, tracking || null) ?? "");
   const facts = [carrier ? `Carrier: ${carrier}` : "", tracking ? `Tracking number: ${tracking}` : ""].filter(Boolean);
+  const items = itemRows(order.lines, order.moreLines, false);
   const lead = `Good news: ${name} has shipped.`;
   const html = frame(look, subject,
-    (test ? paragraph("This is a TEST order, so this email went to you instead of the shopper.") : "") +
+    (test ? paragraph(TEST_NOTE) : "") +
     heading("Your order is on its way") + paragraph(lead) +
     (facts.length ? `<p style="margin:0 0 20px">${facts.map(escape).join("<br>")}</p>` : "") +
     button(look, link ? "Track your package" : "View your order", link ?? look.trackOrder) +
-    `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:0 0 8px">${itemsHtml(order.lines, order.moreLines, false)}</table>`);
+    `${TABLE}border-collapse:collapse;margin:0 0 8px">${items.html}</table>`);
   const text = [
-    ...(test ? ["This is a TEST order, so this email went to you instead of the shopper.", ""] : []),
+    ...(test ? [TEST_NOTE, ""] : []),
     "Your order is on its way", "", lead, ...(facts.length ? ["", ...facts] : []), "",
     ...(link ? [`Track your package: ${link}`] : look.trackOrder ? [`View your order: ${look.trackOrder}`] : []), "",
-    ...itemsText(order.lines, order.moreLines, false), "", look.footer, look.store,
+    items.text, look.footer, look.store,
   ].join("\n");
   return { subject, text, html };
 }
@@ -220,14 +225,15 @@ export function cartReminder(look: Look, cart: CartNews): Message {
   const stopLink = webUrl(cart.stopLink);
   const subject = singleLine(`You left something in your cart at ${look.store}`);
   const lead = `You started checking out at ${look.store} but didn't finish. Your cart is saved.`;
+  const items = cart.lines && itemRows(cart.lines, cart.moreLines, false);
   const stop = "Don't want cart reminder emails?";
   const html = frame(look, subject,
     heading("You left something in your cart") + paragraph(lead) + (back ? button(look, "Return to your cart", back) : "") +
-    (cart.lines ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:0 0 24px">${itemsHtml(cart.lines, cart.moreLines, false)}</table>` : "") +
+    (items ? `${TABLE}border-collapse:collapse;margin:0 0 24px">${items.html}</table>` : "") +
     (stopLink ? `<p style="margin:0;font-size:13px;${MUTED}">${escape(stop)} <a href="${escape(stopLink)}" style="${MUTED}">Stop these emails</a>.</p>` : ""));
   const text = [
     "You left something in your cart", "", lead, ...(back ? ["", `Return to your cart: ${back}`] : []), "",
-    ...(cart.lines ? [...itemsText(cart.lines, cart.moreLines, false), ""] : []),
+    ...(items ? [items.text] : []),
     ...(stopLink ? [`${stop} Stop these emails: ${stopLink}`] : []), "", look.footer, look.store,
   ].join("\n");
   return { subject, text, html };

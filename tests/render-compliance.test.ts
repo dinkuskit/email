@@ -1,19 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { CartNews, OrderNews, ShippedNews } from "../src/news.js";
-import { cartReminder, orderConfirmation, sampleOrder, shippingConfirmation, type Look } from "../src/render.js";
+import { cartReminder, orderConfirmation, sampleOrder, shippingConfirmation, whiteContrast, type Look } from "../src/render.js";
 
 const TRACK = "https://store.example.test/track-order";
 const POISON = `"><img src=x onerror=alert(1)>`;
 
 function look(extra: Partial<Look> = {}): Look {
+  const colour = extra.colour ?? "#2f5d3a";
   return {
     logo: null,
-    colour: "#2f5d3a",
+    colour,
     footer: "Questions? Reply to this email.",
     store: "Camp Store",
     logoUrl: null,
     trackOrder: TRACK,
+    contrast: whiteContrast(colour),
     ...extra,
   };
 }
@@ -30,7 +32,7 @@ function order(extra: Partial<OrderNews> = {}): OrderNews {
     email: "jamie@example.test",
     name: "Jamie Rivera",
     shipTo: { name: "Jamie Rivera", line1: "12 Pine Street", city: "Asheville", region: "NC", postalCode: "28801", country: "US" },
-    lines: [{ name: "Smoky Mountain Tee", options: "Size: M", quantity: 2, unitPrice: usd("2400") }],
+    lines: [{ name: "Pine Trail Tee", options: "Size: M", quantity: 2, unitPrice: usd("2400") }],
     moreLines: 0,
     subtotal: usd("4800"),
     discount: null,
