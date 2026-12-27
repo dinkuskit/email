@@ -61,7 +61,7 @@ export async function courierInbox(route: SandboxedRouteContext, ctx: PluginCont
   const now = Date.now();
   let origin = "";
   try { origin = new URL(ctx.url("/")).origin; } catch { /* no site address: cart links cannot be checked, so cart news is kept as unreadable */ }
-  let saved = 0;
+  let saved = 0, revisit = false;
   for (const item of items) {
     const id = record(item) && typeof item.id === "string" && item.id.length > 0 && item.id.length <= 200 ? item.id : null;
     const at = record(item) ? when(item.at) : null;
@@ -76,11 +76,14 @@ export async function courierInbox(route: SandboxedRouteContext, ctx: PluginCont
       saved++;
       continue;
     }
-    if (kind === "shipped" && !(await keepLaterShipment(ctx, id, delivery, now))) {
-      throw new PluginRouteError("SHIPMENT_NOT_KEPT", "A later shipment is still waiting and was not kept.", 500);
-    }
+    if (kind !== "shipped") continue;
+    const outcome = await keepLaterShipment(ctx, id, delivery, now);
+    if (outcome === "missed") throw new PluginRouteError("SHIPMENT_NOT_KEPT", "A later shipment is still waiting and was not kept.", 500);
+    if (outcome === "revisit") revisit = true;
   }
   if (items.length > 0) await ctx.kv.set(LAST_NEWS, new Date(now).toISOString());
+  // Keep the rest of the page now. Replay is idempotent and needs no second copy of the shipping details.
+  if (revisit) return { courier: COURIER, saved, moved: false };
   // The bookmark moves only after the news is kept, and only from the bookmark this batch was asked from,
   // so a slower, older run never moves it back.
   const current = typeof before?.value === "string" ? before.value : null;

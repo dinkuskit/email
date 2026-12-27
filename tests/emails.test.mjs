@@ -599,6 +599,66 @@ test("a correction that arrives while the sender has the shipping email does not
   }
 });
 
+test("a correction arriving during a refused retry is offered again before the next attempt", async () => {
+  const ctx = store();
+  const { first, second } = correctedShipment();
+  const other = shipped({ tracking: "OTHER" });
+  const page = () => deliver(ctx, "order.shipped", [second, other], "s1", "s3");
+  await deliver(ctx, "order.shipped", [first], null, "s1");
+  ctx.fail.push("451 temporary failure");
+  await run(ctx);
+  await due(ctx, first.id);
+
+  const sender = ctx.email.send;
+  let receipt;
+  ctx.email.send = async () => {
+    receipt = await page();
+    throw new Error("451 temporary failure");
+  };
+  await run(ctx);
+  ctx.email.send = sender;
+  assert.deepEqual(receipt, { courier: 1, saved: 1, moved: false });
+  assert.equal(shippedMark(await call(ctx, { op: "wants" })), "s1");
+  const pending = await row(ctx, first.id);
+  assert.equal(pending.state, "waiting");
+  assert.equal(pending.tries, 2);
+  assert.deepEqual(await page(), { courier: 1, saved: 0, moved: true });
+  const corrected = await row(ctx, first.id);
+  assert.equal(corrected.nextTry, pending.nextTry);
+  assert.equal(corrected.tries, 2);
+  assert.equal(corrected.news.tracking, NEW_TRACKING);
+  await due(ctx, first.id);
+  await run(ctx);
+  await run(ctx);
+  assert.equal(ctx.sent.length, 2);
+  assert.equal(ctx.sent.filter(mail => mail.text.includes("OTHER")).length, 1);
+  const sent = ctx.sent.find(mail => mail.text.includes(NEW_TRACKING));
+  assert.ok(sent, "the retried confirmation has the new tracking number");
+  for (const part of parts(sent)) {
+    assert.ok(part.includes(trackLink(NEW_TRACKING)));
+    assert.ok(!part.includes(OLD_TRACKING));
+  }
+  assert.equal((await row(ctx, first.id)).news, undefined);
+});
+
+test("a correction right after success can pass on the next visit without retaining content or resending", async () => {
+  const ctx = store();
+  const { first, second } = correctedShipment();
+  await deliver(ctx, "order.shipped", [first], null, "s1");
+  await run(ctx);
+  const sendAgain = () => deliver(ctx, "order.shipped", [second], "s2", "s3");
+  assert.equal((await deliver(ctx, "order.shipped", [first], "s1", "s2")).moved, true, "same completion can advance immediately");
+  assert.equal((await sendAgain()).moved, false);
+  const kept = await row(ctx, first.id);
+  assert.equal(kept.news, undefined);
+  assert.equal(JSON.stringify(kept).includes(NEW_TRACKING), false);
+  await ctx.storage.emails.put(first.id, { ...kept, sentAt: new Date(Date.now() - MINUTE).toISOString() });
+  assert.equal((await sendAgain()).moved, true);
+  await run(ctx);
+  assert.equal(ctx.sent.length, 1);
+  assert.equal((await row(ctx, first.id)).news, undefined);
+});
+
 test("a correction that lands before the send claim replaces the shipment the next run sends", async () => {
   const ctx = store();
   const { first, second } = correctedShipment();

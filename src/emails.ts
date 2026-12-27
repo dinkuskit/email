@@ -51,6 +51,10 @@ export const GIVE_UP_MS = 3 * DAY;
 export const RETRY_MINUTES = [1, 5, 15, 60];
 /** Emails handed to the sender in one run; a run is due every minute. */
 export const RUN_MAX = 10;
+/** sentAt is the start of the send run, not a receipt from the sender. */
+export const SEND_TIMEOUT_MS = 25_000;
+// Allow a little clock skew between the two runs, in either order.
+const CLAIM_WINDOW_MS = SEND_TIMEOUT_MS + 5_000;
 /** Log lines are kept 90 days. */
 export const KEEP_MS = 90 * DAY;
 const PRUNE_MAX = 20;
@@ -209,23 +213,25 @@ export function laterShipment(record: EmailRecord, item: { at: string; data: unk
 /**
  * Writes a later shipment onto the waiting email for `id`. The write lands only while that row
  * still waits, so a send that has claimed the row, or already settled it, is left untouched.
- * A lost race is read again. True when the shipment is kept, or when the row is missing, claimed,
- * settled, or already holds this completion time or a newer one. False when three writes miss and
- * the row still waits on an older shipment: the caller fails that delivery, and the courier bookmark stays.
+ * Read a lost race again, including the last one: the sender might now have claimed the row.
  */
-export async function keepLaterShipment(ctx: PluginContext, id: string, item: { at: string; data: unknown }, now: number): Promise<boolean> {
-  for (let attempt = 0; attempt < 3; attempt++) {
+export async function keepLaterShipment(ctx: PluginContext, id: string, item: { at: string; data: unknown }, now: number): Promise<"done" | "revisit" | "missed"> {
+  for (let attempt = 0; ; attempt++) {
     const stored = await emails(ctx).getVersioned(id);
     const record = stored?.value as EmailRecord | undefined;
-    if (!stored || !record) return true;
+    if (!stored || !record) return "done";
+    // Keep the newer completion available from Commerce in case a refusal restores the
+    // old shipment. A success looks the same; the next minute can pass it without resending.
+    if (record.kind === "shipped" && record.state === "sent" && record.sentAt &&
+        Math.abs(now - Date.parse(record.sentAt)) < CLAIM_WINDOW_MS &&
+        completionMs(item.at, item.data) > Date.parse(record.at)) {
+      return "revisit";
+    }
     const next = laterShipment(record, item, now);
-    if (!next) return true;
-    if ((await emails(ctx).compareAndSet(id, stored.revision, next)).applied) return true;
+    if (!next) return "done";
+    if (attempt === 3) return "missed";
+    if ((await emails(ctx).compareAndSet(id, stored.revision, next)).applied) return "done";
   }
-  const stored = await emails(ctx).getVersioned(id);
-  const record = stored?.value as EmailRecord | undefined;
-  if (!stored || !record || !laterShipment(record, item, now)) return true;
-  return false;
 }
 
 /** A courier item as a record, ready to keep; a news item out of shape is kept as not sent. */
