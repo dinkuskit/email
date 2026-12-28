@@ -21,8 +21,11 @@ Use SMTP for these messages. The Cloudflare sender supports transactional mail.
 
 ## Delivery and retries
 
-The scheduler runs every minute, oldest first, with up to ten messages per
-run. The plugin marks a message sent before handing it off, removing the
+Every minute the scheduler checks up to ten due messages, oldest first.
+It starts only as many as it can hand over and record within the sandbox’s
+call limit. The rest stay queued for the next run without using a retry.
+
+The plugin marks a message sent before handing it off, removing the
 recipient and links from storage. It restores pending content only after
 an explicit refusal. This protects against two runs sending the same email.
 

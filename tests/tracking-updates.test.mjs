@@ -466,6 +466,8 @@ test("settled rows drop raw tracking data, equal-seq replay finishes missing chi
     await deliver(backlog, "order.shipped", [tenShips[i]], i === 0 ? null : `s${i}`, `s${i + 1}`);
   }
   await run(backlog);
+  await run(backlog);
+  assert.equal(backlog.sent.length, 10);
   for (const s of tenShips) {
     const p = await row(backlog, s.id);
     await backlog.storage.emails.put(s.id, { ...p, sentAt: new Date(Date.now() - MINUTE).toISOString() });
@@ -496,6 +498,72 @@ test("settled rows drop raw tracking data, equal-seq replay finishes missing chi
   assert.ok(perTick.every((n) => n <= 28), `per-tick calls: ${perTick.join(", ")}`);
 });
 
+test("a refused tracking update at the end of the budget can recover a contended release", async () => {
+  const ctx = store();
+  await ctx.kv.set(ACTIVATED_KEY, new Date(Date.now() - 2 * MINUTE).toISOString());
+  const ships = [shipped(), shipped(), shipped()];
+  await deliver(ctx, "order.shipped", ships);
+  await run(ctx);
+  const past = new Date(Date.now() - MINUTE).toISOString();
+  for (const item of ships) await ctx.storage.emails.put(item.id, { ...await row(ctx, item.id), sentAt: past });
+  const updates = ships.map((item, i) => tracking(item, 1, { tracking: `CHANGE-${i}` }));
+  await deliver(ctx, "order.tracking_updated", updates);
+
+  // The last send is refused. Lose the race to clear its parent reservation on the first try.
+  let used = 0;
+  const take = name => assert.ok(++used <= BRIDGE_LIMIT, `call ${used} (${name})`);
+  const emails = ctx.storage.emails;
+  const contended = { ...emails, async compareAndSet(id, revision, data) {
+    if (id === ships[2].id && !data.claimedSeq) return { applied: false };
+    return emails.compareAndSet(id, revision, data);
+  } };
+  ctx.fail.push(null, null, "451 busy");
+  await run({ ...ctx, kv: metered(ctx.kv, take), log: metered(ctx.log, take),
+    storage: { emails: metered(contended, take) }, email: metered(ctx.email, take) });
+  assert.equal((await row(ctx, updates[2].id)).state, "waiting");
+  const parent = await row(ctx, ships[2].id);
+  assert.equal(parent.claimedSeq, 1);
+  await emails.put(ships[2].id, { ...parent, claimUntil: past });
+  await due(ctx, updates[2].id);
+  await run(ctx);
+  assert.equal((await row(ctx, ships[2].id)).updatesSent, 1);
+  assert.equal(ctx.sent.filter(message => message.text.includes("CHANGE-2")).length, 1);
+});
+
+test("a full shipment page never marks a confirmation sent beyond the bridge limit", async () => {
+  for (const scenario of ["test", "cleanup", "refusals"]) {
+    const ctx = store();
+    const items = Array.from({ length: 8 }, (_, i) => shipped({ test: scenario === "test", tracking: `BOX-${i}` }));
+    await deliver(ctx, "order.shipped", items);
+    if (scenario === "cleanup") {
+      const updatedAt = new Date(Date.now() - 91 * 24 * HOUR).toISOString();
+      for (let i = 0; i < 20; i++) await ctx.storage.emails.put(`old-${i}`, { state: "sent", updatedAt });
+    }
+    if (scenario === "refusals") ctx.fail.push("451 busy", "451 busy", "451 busy");
+    for (let tick = 0; tick < 3; tick++) {
+      let used = 0;
+      const take = name => {
+        if (++used > BRIDGE_LIMIT) throw new Error(`${scenario}: call ${used} (${name})`);
+      };
+      await run({ ...ctx, kv: metered(ctx.kv, take), users: metered(ctx.users, take), log: metered(ctx.log, take),
+        storage: { emails: metered(ctx.storage.emails, take) }, email: metered(ctx.email, take) });
+      assert.ok(used <= BRIDGE_LIMIT);
+      for (const item of items) {
+        const record = await row(ctx, item.id);
+        const copies = ctx.sent.filter(message => message.text.includes(item.data.tracking)).length;
+        assert.equal(copies, record.state === "sent" ? 1 : 0, `${scenario}: ${item.id}`);
+        if (!copies) {
+          assert.equal(record.state, "waiting");
+          assert.equal(record.news.tracking, item.data.tracking);
+          if (record.tries) await due(ctx, item.id);
+        }
+      }
+    }
+    assert.equal(ctx.sent.length, 8);
+    if (scenario === "cleanup") assert.equal(await row(ctx, "old-19"), null);
+  }
+});
+
 test("mixed ordinary confirmations with refusals plus tracking update stays <= 30 calls and never claims without send room", async () => {
   const ctx = store();
   await ctx.kv.set(ACTIVATED_KEY, new Date(Date.now() - 2 * MINUTE).toISOString());
@@ -523,7 +591,7 @@ test("mixed ordinary confirmations with refusals plus tracking update stays <= 3
   const uRow = await row(ctx, upd.id);
   await ctx.storage.emails.put(upd.id, { ...uRow, nextTry: new Date(Date.now() - 1000).toISOString() });
 
-  // First 2 ordinary confirmations suffer explicit SMTP 451 refusals; next 4 succeed (25 bridge calls).
+  // First 2 ordinary confirmations suffer explicit SMTP 451 refusals; next 4 succeed.
   ctx.fail.push("451 temporary refusal", "451 temporary refusal");
   let used = 0;
   const take = (name) => {
@@ -620,6 +688,8 @@ test("failed Administrator lookups count toward bridge budget on 8 due test trac
     await deliver(ctx, "order.shipped", [ships[i]], i === 0 ? null : `s${i}`, `s${i + 1}`);
   }
   await run(ctx);
+  await run(ctx);
+  assert.equal(ctx.sent.length, 8);
   for (const s of ships) {
     const p = await row(ctx, s.id);
     await ctx.storage.emails.put(s.id, { ...p, sentAt: new Date(Date.now() - MINUTE).toISOString() });

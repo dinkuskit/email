@@ -65,7 +65,7 @@ interface Collection {
   compareAndSet(id: string, expectedRevision: string | null, data: unknown): Promise<{ applied: true; revision: string } | { applied: false }>;
   query(options?: { where?: Record<string, unknown>; orderBy?: Record<string, "asc" | "desc">; limit?: number; cursor?: string }):
     Promise<{ items: { id: string; data: unknown }[]; cursor?: string; hasMore?: boolean }>;
-  delete(id: string): Promise<boolean>;
+  deleteMany(ids: string[]): Promise<number>;
 }
 export const emails = (ctx: PluginContext) => (ctx.storage as unknown as { emails: Collection }).emails;
 
@@ -116,6 +116,9 @@ const activeUpdateClaim = (parent: EmailRecord, now: number) =>
 /** Log lines are kept 90 days. */
 export const KEEP_MS = 90 * DAY;
 const PRUNE_MAX = 20;
+const BRIDGE_LIMIT = 30;
+// Claim, handoff, and (on refusal) a log or sender-status call plus the write that restores the email.
+const HANDOFF_CALLS = 4;
 /** The template's Cloudflare guard refuses a cart email with this code (store-email-sender-20261122). */
 const BLOCKED = /MARKETING_BLOCKED/;
 /**
@@ -486,15 +489,15 @@ function message(record: EmailRecord, looks: Look): Message {
 }
 
 /** Clear an order-level tracking reservation held by `seq`. */
-async function releaseParentClaim(ctx: PluginContext, parentId: string, seq: number, countOp: () => void): Promise<void> {
+async function releaseParentClaim(ctx: PluginContext, parentId: string, seq: number, countOp: () => number): Promise<void> {
   for (let attempt = 0; attempt < 2; attempt++) {
     countOp();
     const stored = await emails(ctx).getVersioned(parentId);
     const parent = stored?.value as EmailRecord | undefined;
     if (!stored || !parent || parent.claimedSeq !== seq) return;
     const { claimedSeq: _c, claimUntil: _u, ...rest } = parent;
-    countOp();
-    if ((await emails(ctx).compareAndSet(parentId, stored.revision, rest)).applied) return;
+    const left = countOp();
+    if ((await emails(ctx).compareAndSet(parentId, stored.revision, rest)).applied || left < 2) return;
   }
 }
 
@@ -504,7 +507,7 @@ async function finalizeParentClaim(
   parentId: string,
   seq: number,
   sentDigest: string | undefined,
-  countOp: () => void,
+  countOp: () => number,
 ): Promise<boolean> {
   for (let attempt = 0; attempt < 2; attempt++) {
     countOp();
@@ -525,8 +528,9 @@ async function finalizeParentClaim(
         delete next.notified;
       }
     }
-    countOp();
+    const left = countOp();
     if ((await emails(ctx).compareAndSet(parentId, stored.revision, next)).applied) return true;
+    if (left < 2) break; // Leave a contended claim to the existing expiry recovery.
   }
   return false;
 }
@@ -609,7 +613,7 @@ export interface RunResult { sent: number; failed: number; skipped: number; reas
 export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<RunResult> {
   const result: RunResult = { sent: 0, failed: 0, skipped: 0 };
   let ops = 0;
-  const countOp = () => { ops += 1; };
+  const countOp = () => { ops++; return BRIDGE_LIMIT - ops; };
   ops += await prune(ctx, now);
   const sender = ctx.email;
   await ctx.kv.set(NO_SENDER, !sender); ops++;
@@ -634,16 +638,17 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
     return shippingEnabled;
   };
   for (const { id } of page.items) {
-    // Stop reading further rows once tracking send budget is exhausted (zero tail reads over the cap).
-    if (trackingSeen && (trackingClaims >= TRACKING_RUN_MAX || ops + 8 > 30)) break;
+    // Even a skip may read the row, a setting and the Administrator, then write the result.
+    if (ops + 4 > BRIDGE_LIMIT) break;
+    if (trackingSeen && (trackingClaims >= TRACKING_RUN_MAX || ops + 8 > BRIDGE_LIMIT)) break;
     const stored = await emails(ctx).getVersioned(id); ops++;
     const record = stored?.value as EmailRecord | undefined;
     if (!stored || !record || record.state !== "waiting" || !record.news || !(record.nextTry! <= iso)) continue;
     const isTracking = record.kind === "tracking";
     if (isTracking) {
       trackingSeen = true;
-      // Reserve full room for readShipping (optional 1) + parent read (1) + reserve (1) + claim (1) + send (1) + finalize/recovery (3).
-      if (trackingClaims >= TRACKING_RUN_MAX || ops + (shippingEnabled === undefined ? 8 : 7) > 30) break;
+      // Allow for the shipping setting, parent read, expired claim recovery and a logged skip.
+      if (trackingClaims >= TRACKING_RUN_MAX || ops + (shippingEnabled === undefined ? 8 : 7) > BRIDGE_LIMIT) break;
     }
     let reason = await stopped(ctx, record, now, (record.kind === "shipped" || isTracking) ? await readShipping() : undefined, countOp);
     if (!reason && (result.reason || !sender || !looks)) continue; // waits for a sender
@@ -676,22 +681,22 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
         else if (activeUpdateClaim(parent, now) && parent.claimedSeq !== trackingSeq) continue;
       }
       if (!reason && parentStored && parent) {
-        // Reserve full settlement/recovery capacity (reserve + claim + send + restore + release) before claiming the child.
-        if (ops + (record.test && owner === undefined ? 7 : 6) > 30) break;
+        // Tracking also reserves the parent and reads and writes it again to settle the claim.
+        const ownerCalls = record.test && owner === undefined ? 1 : 0;
+        if (ops + ownerCalls + HANDOFF_CALLS + 3 > BRIDGE_LIMIT) break;
         let to = record.test ? null : tNews.email;
         if (record.test) {
           try {
             if (owner === undefined) owner = await ownerAddress(ctx, countOp);
             to = owner;
           } catch {
+            ops++;
             ctx.log.warn("Could not look up Administrator address for a test tracking update; leaving queued");
             continue;
           }
           if (!to) {
-            if ((await emails(ctx).compareAndSet(id, stored.revision, settle(record, { state: "stopped", reason: "Not sent: no Administrator address for a test order", updatedAt: iso }))).applied) {
-              ops++;
-              result.skipped++;
-            }
+            ops++;
+            if ((await emails(ctx).compareAndSet(id, stored.revision, settle(record, { state: "stopped", reason: "Not sent: no Administrator address for a test order", updatedAt: iso }))).applied) result.skipped++;
             continue;
           }
         }
@@ -726,12 +731,14 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
         const outcome = unknownHandoff(refusal);
         if (!outcome && missingProvider(refusal)) {
           await emails(ctx).compareAndSet(id, claim.revision, record); ops++;
+          ops++; // Keep the status write available even if releasing the parent needs a retry.
           await releaseParentClaim(ctx, parentId, trackingSeq, countOp);
           result.reason = "no-sender";
-          await ctx.kv.set(NO_SENDER, true); ops++;
+          await ctx.kv.set(NO_SENDER, true);
           continue;
         }
         result.failed++;
+        ops++; // Each refusal below logs through the bridge.
         if (outcome) {
           ctx.log.warn("An email's handoff to the store's email sender was not confirmed, so it was not tried again", { kind: record.kind, tries });
           await emails(ctx).compareAndSet(id, claim.revision, { ...unsent, state: "unknown", reason: outcome === "timeout" ? UNKNOWN_TIMEOUT : UNKNOWN_DROP }); ops++;
@@ -766,11 +773,13 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
       if (!to) reason = "Not sent: no Administrator address for a test order";
     }
     if (reason) {
-      if (isTracking) ctx.log.info("Tracking update skipped", { reason });
+      if (isTracking) { ctx.log.info("Tracking update skipped", { reason }); ops++; }
       ops++;
       if ((await emails(ctx).compareAndSet(id, stored.revision, settle(record, { state: "skipped", reason, updatedAt: iso }))).applied) result.skipped++;
       continue;
     }
+    // Claiming drops the payload. If we cannot finish this handoff, leave it due for the next run.
+    if (ops + HANDOFF_CALLS > BRIDGE_LIMIT) break;
     const tries = record.tries + 1;
     const extra: Partial<EmailRecord> = record.kind === "shipped"
       ? { notifiedDigest: await trackingDigest((record.news as ShippedNews).orderId, normalizePair((record.news as ShippedNews).carrier, (record.news as ShippedNews).tracking)) }
@@ -811,7 +820,9 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
       continue;
     }
     result.failed++;
-    if (BLOCKED.test(words)) change = { ...unsent, state: "blocked", reason: "Not sent: cart emails need an SMTP sender" };
+    const blocked = BLOCKED.test(words);
+    if (!blocked) ops++; // The warning is a bridge call too.
+    if (blocked) change = { ...unsent, state: "blocked", reason: "Not sent: cart emails need an SMTP sender" };
     else if (outcome) {
       ctx.log.warn("An email's handoff to the store's email sender was not confirmed, so it was not tried again", { kind: record.kind, tries });
       change = { ...unsent, state: "unknown", reason: outcome === "timeout" ? UNKNOWN_TIMEOUT : UNKNOWN_DROP };
@@ -833,8 +844,9 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
 async function prune(ctx: PluginContext, now: number): Promise<number> {
   const cutoff = new Date(now - KEEP_MS).toISOString();
   const { items } = await emails(ctx).query({ where: { updatedAt: { lt: cutoff } }, orderBy: { updatedAt: "asc" }, limit: PRUNE_MAX });
-  for (const { id } of items) await emails(ctx).delete(id);
-  return 1 + items.length;
+  if (!items.length) return 1;
+  await emails(ctx).deleteMany(items.map(({ id }) => id));
+  return 2;
 }
 
 export interface SenderState { noSender: boolean; noAddress: boolean }

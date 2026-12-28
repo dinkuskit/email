@@ -15,6 +15,7 @@ function collection() {
     async get(id) { return rows.get(id)?.data ?? null; },
     async put(id, data) { rows.set(id, { data: structuredClone(data), revision: String(++clock) }); },
     async delete(id) { return rows.delete(id); },
+    async deleteMany(ids) { return ids.filter(id => rows.delete(id)).length; },
     async count(where) { return [...rows.values()].filter(row => matches(row.data, where)).length; },
     async query({ where, orderBy, limit = 50, cursor } = {}) {
       const all = [...rows.entries()].filter(([, row]) => matches(row.data, where));
