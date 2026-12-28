@@ -109,6 +109,17 @@ function clues(error: unknown): Clue[] {
   return out;
 }
 
+/** email:send exposes ctx.email even without a provider. Cloudflare RPC can move the error name
+ * into the message; local workerd wraps it in JSON. Don't match a provider quoting those words. */
+function missingProvider(error: unknown): boolean {
+  if (own(error, "name") === "EmailNotConfiguredError" || own(error, "code") === "EMAIL_NOT_CONFIGURED") return true;
+  const words = typeof error === "string" ? error : own(error, "message");
+  const missing = "No email provider is configured. Install and activate an email provider plugin, then select it in Settings > Email.";
+  if (words === `EmailNotConfiguredError: ${missing}`) return true;
+  return [missing, "Email is not configured. No email provider is available."].some(message =>
+    words === message || words === `Bridge call email/send failed: ${JSON.stringify({ error: message })}`);
+}
+
 /** The sender connection never opened, so the message was not handed over. */
 function connectTimeout(clue: Clue): boolean {
   if (/^UND_ERR_CONNECT_TIMEOUT$/i.test(clue.code) || clue.name === "ConnectTimeoutError") return true;
@@ -303,19 +314,19 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
   // Links in an email must be whole web addresses; a site that does not know its own would send dead ones.
   const addressed = /^https?:\/\/[^/]/.test(ctx.url("/"));
   await ctx.kv.set(NO_ADDRESS, !addressed);
-  const blocked: RunResult["reason"] = !sender ? "no-sender" : !addressed ? "no-address" : undefined;
-  if (blocked) result.reason = blocked;
+  if (!sender) result.reason = "no-sender";
+  else if (!addressed) result.reason = "no-address";
   const iso = new Date(now).toISOString();
   const page = await emails(ctx).query({ where: { state: "waiting", nextTry: { lte: iso } }, orderBy: { nextTry: "asc" }, limit: RUN_MAX });
   if (page.items.length === 0) return result;
-  const looks = blocked ? null : await look(ctx);
+  const looks = result.reason ? null : await look(ctx);
   let owner: string | null | undefined;
   for (const { id } of page.items) {
     const stored = await emails(ctx).getVersioned(id);
     const record = stored?.value as EmailRecord | undefined;
     if (!stored || !record || record.state !== "waiting" || !record.news || !(record.nextTry! <= iso)) continue;
     let reason = await stopped(ctx, record, now);
-    if (!reason && (blocked || !sender || !looks)) continue; // waits for a sender
+    if (!reason && (result.reason || !sender || !looks)) continue; // waits for a sender
     let to = record.test ? null : (record.news as { email: string | null }).email;
     if (!reason && record.test) {
       owner ??= await ownerAddress(ctx);
@@ -348,6 +359,14 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
       continue;
     }
     const outcome = unknownHandoff(refusal);
+    if (!outcome && missingProvider(refusal)) {
+      // No handoff was possible. Restore this claim's original deadline, contents and retry count.
+      // Keep checking the rest of the page for expiry and opt-outs, but don't probe the sender again.
+      await emails(ctx).compareAndSet(id, claim.revision, record);
+      result.reason = "no-sender";
+      await ctx.kv.set(NO_SENDER, true);
+      continue;
+    }
     result.failed++;
     if (BLOCKED.test(words)) change = { ...unsent, state: "blocked", reason: "Not sent: cart emails need an SMTP sender" };
     else if (outcome) {
