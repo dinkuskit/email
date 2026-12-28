@@ -72,6 +72,9 @@ const UNKNOWN_TIMEOUT = "Unknown: the handoff timed out. Not tried again, in cas
 const UNKNOWN_DROP = "Unknown: the handoff dropped. Not tried again, in case the sender already took it";
 const HOST_DEADLINE = /hook timeout after \d+\s*ms|exceeded wall-time limit/i;
 const TIMEOUT_TEXT = /\b(?:etimedout|und_err_(?:headers|body)_timeout)\b|\btimed out\b|\btimeout\b/i;
+// EmDash's built-in SMTP sender can lose the final reply after DATA. Match the whole error
+// (including its sandbox wrappers), not a server's explicit refusal quoting these words.
+const SMTP_CLOSED = "SMTP connection closed unexpectedly";
 const DROP_CODE = /^(?:ECONNRESET|ECONNABORTED|EPIPE|UND_ERR_SOCKET|UND_ERR_ABORTED|ABORT_ERR)$/;
 const REFUSED_CODE = /^(?:ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ENETDOWN)$/;
 const DROP_TEXT = /socket hang up|\bfetch failed\b|operation was aborted|\bconnection reset\b|\baborted\b|\beconnreset\b|\beconnaborted\b|\bepipe\b|\bund_err_socket\b|\bund_err_aborted\b/i;
@@ -137,6 +140,8 @@ function openedThenFailed(clue: Clue): boolean {
  */
 function unknownHandoff(error: unknown): "timeout" | "drop" | null {
   const list = clues(error);
+  if (list.some(({ message }) => message === SMTP_CLOSED || message === `SmtpDeliveryError: ${SMTP_CLOSED}` ||
+    message === `Bridge call email/send failed: ${JSON.stringify({ error: SMTP_CLOSED })}`)) return "drop";
   const text = list.map(clue => `${clue.name}\n${clue.code}\n${clue.message}`).join("\n");
   if (list.some(connectTimeout) && !list.some(openedThenFailed)) return null;
   if (HOST_DEADLINE.test(text) || list.some(clue => clue.name === "HookTimeoutError" || clue.name === "TimeoutError") || TIMEOUT_TEXT.test(text)) return "timeout";

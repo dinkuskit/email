@@ -91,6 +91,10 @@ test("an abort, a dropped connection, a post-connect timeout, and a sandboxed ho
     [abort, DROPPED],
     [reset, DROPPED],
     [hangup, DROPPED],
+    // Built-in SMTP: the server may have queued DATA and closed before its final 250 reached EmDash.
+    [() => new Error("SMTP connection closed unexpectedly"), DROPPED],
+    [() => new Error("SmtpDeliveryError: SMTP connection closed unexpectedly"), DROPPED],
+    [() => new Error('Bridge call email/send failed: {"error":"SMTP connection closed unexpectedly"}'), DROPPED],
     [() => new Error("fetch failed"), DROPPED],
   ];
   for (const [make, reason] of cases) {
@@ -128,6 +132,18 @@ test("an explicit refusal still restores the email, retries, and delivers it onc
   assert.equal(ctx.sent[0].to, item.data.email);
   assert.equal((await row(ctx, item.id)).state, "sent");
   assert.equal((await row(ctx, item.id)).news, undefined);
+  await run(ctx);
+  assert.equal(ctx.sent.length, 1);
+});
+
+test("an SMTP refusal quoting a connection error still retries", async () => {
+  const ctx = store();
+  const item = paid();
+  await deliver(ctx, [item]);
+  ctx.fail.push("SMTP message accepted failed: 451 temporary failure: SMTP connection closed unexpectedly");
+  await run(ctx);
+  assert.equal((await row(ctx, item.id)).state, "waiting");
+  await due(ctx, item.id);
   await run(ctx);
   assert.equal(ctx.sent.length, 1);
 });
