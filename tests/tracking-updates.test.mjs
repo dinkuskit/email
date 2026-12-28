@@ -270,13 +270,17 @@ test("lifetime send cap of 3 and crash reconciliation prevent duplicates or cap 
   await crash.ctx.storage.emails.put(c3.id, {
     kind: "tracking", state: "sent", at: c3.at, receivedAt: c3.at, updatedAt: c3.at,
     tries: 1, label: "Order tracking updated", masked: "k••••@example.test",
-    notified: { carrier: "usps", tracking: "C-3" },
+    notifiedDigest: await (async () => {
+      const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([crash.ship.data.orderId, "usps", "C-3"]))));
+      return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+    })(),
   });
   await run(crash.ctx);
   assert.equal(crash.ctx.sent.length, 1, "reconciled cap=3 stops 4th send");
   assert.equal((await row(crash.ctx, crash.ship.id)).updatesSent, 3);
   assert.equal((await row(crash.ctx, crash.ship.id)).claimUntil, undefined);
-  assert.deepEqual((await row(crash.ctx, crash.ship.id)).notified, { carrier: "usps", tracking: "C-3" });
+  assert.match((await row(crash.ctx, crash.ship.id)).notifiedDigest, /^[0-9a-f]{64}$/);
+  assert.equal(JSON.stringify(await row(crash.ctx, crash.ship.id)).includes("C-3"), false);
   assert.equal((await row(crash.ctx, c4.id)).state, "skipped");
 });
 
@@ -358,4 +362,112 @@ test("bridge call counts stay <= 28 (<= 30 cap) on wants, deliver (batch 4), and
   const sendUsed = await countCalls((c) => run(c));
   assert.ok(sendUsed <= 28, `sendDue(3 updates) used ${sendUsed}`);
   assert.equal(ctx.sent.length, 7, "at most 3 tracking updates sent per run");
+});
+
+test("settled rows drop raw tracking data, equal-seq replay finishes missing child, and 10-row backlog stays <= 28 calls", async () => {
+  // 1. Zero raw carrier/tracking retained on settled initial or update records.
+  const { ctx: rctx, ship } = await setupSentParent({ carrier: "USPS", tracking: "SECRET-TRACK-111" });
+  const settledInitial = await row(rctx, ship.id);
+  assert.equal(JSON.stringify(settledInitial).includes("SECRET-TRACK-111"), false);
+  assert.equal(JSON.stringify(settledInitial).includes("secret-track-111"), false);
+  assert.equal(settledInitial.notified, undefined);
+  assert.match(settledInitial.notifiedDigest, /^[0-9a-f]{64}$/);
+
+  const upd = tracking(ship, 1, { carrier: "FedEx", tracking: "SECRET-TRACK-222" });
+  await deliver(rctx, "order.tracking_updated", [upd], null, "t1");
+  await run(rctx);
+  const settledParent = await row(rctx, ship.id);
+  const settledChild = await row(rctx, upd.id);
+  assert.equal(JSON.stringify(settledParent).includes("SECRET-TRACK-222"), false);
+  assert.equal(JSON.stringify(settledChild).includes("SECRET-TRACK-222"), false);
+  assert.equal(settledParent.notified, undefined);
+  assert.equal(settledChild.notified, undefined);
+  assert.match(settledParent.notifiedDigest, /^[0-9a-f]{64}$/);
+
+  // 2. Equal-sequence replay completes a missing child write after parent.latestSeq was raised.
+  const replay = await setupSentParent({ carrier: "USPS", tracking: "EQ-ORIG" });
+  const eqItem = tracking(replay.ship, 1, { carrier: "UPS", tracking: "EQ-NEW" });
+  const origCas = replay.ctx.storage.emails.compareAndSet;
+  let droppedOnce = false;
+  replay.ctx.storage.emails.compareAndSet = async (id, expected, data) => {
+    if (!droppedOnce && id === eqItem.id && expected === null) {
+      droppedOnce = true;
+      return { applied: false };
+    }
+    return origCas(id, expected, data);
+  };
+  await deliver(replay.ctx, "order.tracking_updated", [eqItem], null, "t1");
+  assert.equal((await row(replay.ctx, replay.ship.id)).latestSeq, 1);
+  assert.equal(await row(replay.ctx, eqItem.id), null);
+  const replayed = await deliver(replay.ctx, "order.tracking_updated", [eqItem], null, "t1");
+  assert.equal(replayed.saved, 1);
+  assert.equal((await row(replay.ctx, eqItem.id)).state, "waiting");
+  await run(replay.ctx);
+  assert.equal(replay.ctx.sent.length, 2);
+  assert.match(replay.ctx.sent[1].text, /EQ-NEW/);
+
+  // 3. Pre-upgrade v0.2.3 shipped rows (no new fields) remain compatible (sent + waiting + legacy notified).
+  const legacy = store();
+  await legacy.kv.set(ACTIVATED_KEY, new Date(Date.now() - 2 * MINUTE).toISOString());
+  const oldSent = shipped({ carrier: "USPS", tracking: "OLD-SENT" });
+  const oldWait = shipped({ carrier: "USPS", tracking: "OLD-WAIT" });
+  const oldAt = new Date(Date.now() - 5 * MINUTE).toISOString();
+  await legacy.storage.emails.put(oldSent.id, {
+    kind: "shipped", state: "sent", at: oldAt, receivedAt: oldAt, updatedAt: oldAt, sentAt: oldAt,
+    tries: 1, label: `Order #${oldSent.data.number} shipped`, masked: "k••••@example.test",
+  });
+  await deliver(legacy, "order.shipped", [oldWait], null, "s1");
+  const waitingPre = await row(legacy, oldWait.id);
+  await legacy.storage.emails.put(oldWait.id, { ...waitingPre, at: oldAt, receivedAt: oldAt, updatedAt: oldAt, nextTry: oldAt });
+  const legacyUpdSent = tracking(oldSent, 1, { carrier: "UPS", tracking: "OLD-SENT-2" });
+  const legacyUpdWait = tracking(oldWait, 1, { carrier: "UPS", tracking: "OLD-WAIT-2" });
+  assert.equal((await deliver(legacy, "order.tracking_updated", [legacyUpdSent, legacyUpdWait], null, "t2")).saved, 1);
+  assert.equal((await row(legacy, legacyUpdWait.id)).state, "skipped");
+  await run(legacy);
+  assert.equal(legacy.sent.length, 2);
+
+  // Legacy plaintext notified still suppresses unchanged tracking without crashing.
+  const pSent = await row(legacy, oldSent.id);
+  await legacy.storage.emails.put(oldSent.id, { ...pSent, notified: { carrier: "ups", tracking: "OLD-SENT-2" }, notifiedDigest: undefined });
+  const legacySame = tracking(oldSent, 2, { carrier: "UPS", tracking: "old-sent-2" });
+  assert.equal((await deliver(legacy, "order.tracking_updated", [legacySame], "t2", "t3")).saved, 0);
+  assert.equal((await row(legacy, legacySame.id)).state, "skipped");
+
+  // 4. 10 due tracking updates with a picked logo stay <= 28 calls (zero tail reads over 30 cap).
+  const backlog = store();
+  await backlog.kv.set("state:styling", { logo: "m-logo", colour: "#2f5d3a", footer: "Thanks" });
+  await backlog.kv.set(ACTIVATED_KEY, new Date(Date.now() - 2 * MINUTE).toISOString());
+  const tenShips = Array.from({ length: 10 }, () => shipped({ carrier: "USPS", tracking: "INIT" }));
+  for (let i = 0; i < tenShips.length; i++) {
+    await deliver(backlog, "order.shipped", [tenShips[i]], i === 0 ? null : `s${i}`, `s${i + 1}`);
+  }
+  await run(backlog);
+  for (const s of tenShips) {
+    const p = await row(backlog, s.id);
+    await backlog.storage.emails.put(s.id, { ...p, sentAt: new Date(Date.now() - MINUTE).toISOString() });
+  }
+  const tenUpdates = tenShips.map((s, i) => tracking(s, 1, { tracking: `UPD-${i}` }));
+  for (let i = 0; i < tenUpdates.length; i += 4) {
+    await deliver(backlog, "order.tracking_updated", tenUpdates.slice(i, i + 4), i === 0 ? null : `t${i}`, `t${i + 4}`);
+  }
+  const perTick = [];
+  for (let tick = 0; tick < 4; tick++) {
+    let used = 0;
+    const take = (name) => {
+      used++;
+      if (used > BRIDGE_LIMIT) throw new Error(`Tick ${tick} call ${used} exceeded ${BRIDGE_LIMIT} (${name})`);
+    };
+    const capped = {
+      ...backlog,
+      kv: metered(backlog.kv, take),
+      storage: { emails: metered(backlog.storage.emails, take) },
+      media: metered(backlog.media, take),
+      email: metered(backlog.email, take),
+    };
+    await run(capped);
+    assert.ok(used <= 28, `tick ${tick} used ${used} > 28`);
+    perTick.push(used);
+  }
+  assert.equal(backlog.sent.length, 20, "10 initial + 10 tracking updates sent across 4 ticks");
+  assert.ok(perTick.every((n) => n <= 28), `per-tick calls: ${perTick.join(", ")}`);
 });

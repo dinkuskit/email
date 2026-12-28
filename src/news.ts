@@ -57,6 +57,15 @@ export const isMaterialTrackingChange = (
   const next = normalizePair(carrier, tracking);
   return next.tracking !== "" && !samePair(next, previous);
 };
+
+/** Irreversible per-order digest so settled rows retain zero reconstructable tracking data. */
+export async function trackingDigest(orderId: string, pair: TrackingPair): Promise<string> {
+  const payload = new TextEncoder().encode(JSON.stringify([orderId, pair.carrier, pair.tracking]));
+  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", payload));
+  let hex = "";
+  for (const byte of bytes) hex += byte.toString(16).padStart(2, "0");
+  return hex;
+}
 /** Commerce keeps each item under the courier's 8 KB by dropping lines and says how many it left out (moreLines). */
 const LINES_MAX = 100;
 
