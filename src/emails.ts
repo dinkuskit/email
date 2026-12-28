@@ -90,7 +90,14 @@ export const NO_PARENT_WAIT_MS = 30 * MINUTE;
 export const SEND_TIMEOUT_MS = 25_000;
 // Allow a little clock skew between the two runs, in either order.
 const CLAIM_WINDOW_MS = SEND_TIMEOUT_MS + 5_000;
+const SMTP_STATUS = /(?:^|[\s:("'])([45][0-5]\d)(?:$|[\s\-.,)"':])/;
+const SMTP_ENHANCED = /(?:^|[\s:("'])([45]\.\d+\.\d+)(?:$|[\s\-.,)"':])/;
 const PERMANENT_REFUSAL = /\b5\d\d\b|permanent|invalid recipient|user unknown|mailbox unavailable|rejected/i;
+function isPermanentRefusal(words: string): boolean {
+  const code = SMTP_STATUS.exec(words)?.[1] ?? SMTP_ENHANCED.exec(words)?.[1];
+  if (code) return code.startsWith("5");
+  return PERMANENT_REFUSAL.test(words);
+}
 const parentIdOf = (orderId: string) => `${orderId}:shipped`;
 const childIdOf = (orderId: string, seq: number) => `${orderId}:tracking:${seq}`;
 const parentMatchesPair = (parent: EmailRecord | undefined, pair: TrackingPair, digest: string): boolean => {
@@ -415,7 +422,8 @@ export async function keepTrackingUpdate(
       return "done";
     }
     const digest = await trackingDigest(news.orderId, pair);
-    if (parentMatchesPair(parent, pair, digest)) {
+    // Defer unchanged suppression while an expired claim remains unresolved so sendDue reconciles first.
+    if (parent.claimedSeq === undefined && parentMatchesPair(parent, pair, digest)) {
       await storeSkip("Not sent: tracking did not change", "unchanged");
       return "done";
     }
@@ -438,8 +446,9 @@ export async function keepTrackingUpdate(
 }
 
 /** The store's first Administrator, who gets the emails of TEST orders; null when the store has none with an address. */
-export async function ownerAddress(ctx: PluginContext): Promise<string | null> {
+export async function ownerAddress(ctx: PluginContext, countOp?: () => void): Promise<string | null> {
   if (!ctx.users) return null;
+  countOp?.();
   const { items } = await ctx.users.list({ role: 50, limit: 100 });
   const owner = items.filter(user => user.role >= 50 && user.email).sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
   return owner?.email ?? null;
@@ -650,7 +659,7 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
       if (!parentStored || !parent) {
         reason = "Not sent: no initial shipping confirmation";
       } else {
-        if (parent.claimUntil && Date.parse(parent.claimUntil) <= now) {
+        if (parent.claimedSeq !== undefined && (!parent.claimUntil || Date.parse(parent.claimUntil) <= now)) {
           parentStored = await reconcileExpiredClaim(ctx, parentId, parentStored, tNews.orderId, trackingSeq, countOp);
           parent = parentStored?.value as EmailRecord | undefined;
           if (!parentStored || !parent) continue;
@@ -668,7 +677,7 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
         let to = record.test ? null : tNews.email;
         if (record.test) {
           try {
-            if (owner === undefined) { owner = await ownerAddress(ctx); ops++; }
+            if (owner === undefined) owner = await ownerAddress(ctx, countOp);
             to = owner;
           } catch {
             ctx.log.warn("Could not look up Administrator address for a test tracking update; leaving queued");
@@ -723,7 +732,7 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
           ctx.log.warn("An email's handoff to the store's email sender was not confirmed, so it was not tried again", { kind: record.kind, tries });
           await emails(ctx).compareAndSet(id, claim.revision, { ...unsent, state: "unknown", reason: outcome === "timeout" ? UNKNOWN_TIMEOUT : UNKNOWN_DROP }); ops++;
           await finalizeParentClaim(ctx, parentId, trackingSeq, trackingHash, countOp);
-        } else if (tries > RETRY_MINUTES.length || PERMANENT_REFUSAL.test(words)) {
+        } else if (tries > RETRY_MINUTES.length || isPermanentRefusal(words)) {
           ctx.log.warn("A tracking update email was permanently refused or exhausted retries", { kind: record.kind, tries });
           const { notifiedDigest: _d, ...stoppedChild } = unsent;
           await emails(ctx).compareAndSet(id, claim.revision, {
@@ -748,7 +757,7 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
 
     let to = record.test ? null : (record.news as { email: string | null }).email;
     if (!reason && record.test) {
-      if (owner === undefined) { owner = await ownerAddress(ctx); ops++; }
+      if (owner === undefined) owner = await ownerAddress(ctx, countOp);
       to = owner;
       if (!to) reason = "Not sent: no Administrator address for a test order";
     }

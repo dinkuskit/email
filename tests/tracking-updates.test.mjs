@@ -511,6 +511,7 @@ test("mixed ordinary confirmations with refusals plus tracking update stays <= 3
     kv: metered(ctx.kv, take),
     storage: { emails: metered(ctx.storage.emails, take) },
     media: metered(ctx.media, take),
+    users: metered(ctx.users, take),
     email: metered(ctx.email, take),
   };
   await run(capped);
@@ -524,4 +525,113 @@ test("mixed ordinary confirmations with refusals plus tracking update stays <= 3
   await run(ctx);
   assert.equal((await row(ctx, upd.id)).state, "sent");
   assert.match(ctx.sent.at(-1).text, /MIX-NEW/);
+});
+
+test("explicit 4xx temporary SMTP rejection retries even when message contains rejected text", async () => {
+  const { ctx, ship } = await setupSentParent({ carrier: "USPS", tracking: "TEMP-ORIG" });
+  const upd = tracking(ship, 1, { carrier: "UPS", tracking: "TEMP-NEW" });
+  assert.equal((await deliver(ctx, "order.tracking_updated", [upd], null, "t1")).saved, 1);
+
+  ctx.fail.push("451 4.7.1 Message rejected due to temporary policy failure");
+  await run(ctx);
+  const afterTemp = await row(ctx, upd.id);
+  assert.equal(afterTemp.state, "waiting");
+  assert.equal(afterTemp.tries, 1);
+  assert.equal(afterTemp.news.tracking, "TEMP-NEW");
+  assert.equal((await row(ctx, ship.id)).claimUntil, undefined);
+
+  await due(ctx, upd.id);
+  await run(ctx);
+  assert.equal((await row(ctx, upd.id)).state, "sent");
+  assert.match(ctx.sent.at(-1).text, /TEMP-NEW/);
+
+  // Explicit 5xx refusal still stops immediately and drops payload.
+  const p = await row(ctx, ship.id);
+  await ctx.storage.emails.put(ship.id, { ...p, sentAt: new Date(Date.now() - MINUTE).toISOString() });
+  const perm = tracking(ship, 2, { carrier: "UPS", tracking: "PERM-NEW" });
+  assert.equal((await deliver(ctx, "order.tracking_updated", [perm], "t1", "t2")).saved, 1);
+  ctx.fail.push("550 5.1.1 User unknown");
+  await run(ctx);
+  const afterPerm = await row(ctx, perm.id);
+  assert.equal(afterPerm.state, "stopped");
+  assert.equal(afterPerm.news, undefined);
+});
+
+test("expired reservation is reconciled before suppressing revert to initial tracking", async () => {
+  const { ctx, ship } = await setupSentParent({ carrier: "USPS", tracking: "REV-A" });
+  const updB = tracking(ship, 1, { carrier: "UPS", tracking: "REV-B" });
+  assert.equal((await deliver(ctx, "order.tracking_updated", [updB], null, "t1")).saved, 1);
+
+  // Simulate post-handoff crash: child 1 settled with REV-B digest, parent still at REV-A with expired claim.
+  const past = new Date(Date.now() - MINUTE).toISOString();
+  const child1 = await row(ctx, updB.id);
+  const { news: _n, nextTry: _nt, ...childRest } = child1;
+  const parent = await row(ctx, ship.id);
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([ship.data.orderId, "ups", "REV-B"])));
+  const digestB = [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  await ctx.storage.emails.put(updB.id, { ...childRest, state: "sent", sentAt: past, updatedAt: past, tries: 1, notifiedDigest: digestB });
+  await ctx.storage.emails.put(ship.id, { ...parent, latestSeq: 1, claimedSeq: 1, claimUntil: past, updatesSent: 0 });
+
+  // Commerce reverts to REV-A before finalizeParentClaim ever ran.
+  const updA = tracking(ship, 2, { carrier: "USPS", tracking: "REV-A" });
+  assert.equal((await deliver(ctx, "order.tracking_updated", [updA], "t1", "t2")).saved, 1);
+  assert.equal((await row(ctx, updA.id)).state, "waiting");
+
+  await run(ctx);
+  assert.equal((await row(ctx, updA.id)).state, "sent");
+  assert.equal(ctx.sent.length, 2);
+  assert.match(ctx.sent[1].text, /REV-A/);
+  const finalParent = await row(ctx, ship.id);
+  assert.equal(finalParent.updatesSent, 2);
+  assert.equal(finalParent.lastFinalizedSeq, 2);
+  assert.equal(finalParent.claimedSeq, undefined);
+  assert.equal(finalParent.claimUntil, undefined);
+});
+
+test("failed Administrator lookups count toward bridge budget on 8 due test tracking updates", async () => {
+  const ctx = store();
+  await ctx.kv.set(ACTIVATED_KEY, new Date(Date.now() - 2 * MINUTE).toISOString());
+  const ships = Array.from({ length: 8 }, () => shipped({ test: true, email: null, carrier: "USPS", tracking: "TEST-INIT" }));
+  for (let i = 0; i < ships.length; i++) {
+    await deliver(ctx, "order.shipped", [ships[i]], i === 0 ? null : `s${i}`, `s${i + 1}`);
+  }
+  await run(ctx);
+  for (const s of ships) {
+    const p = await row(ctx, s.id);
+    await ctx.storage.emails.put(s.id, { ...p, sentAt: new Date(Date.now() - MINUTE).toISOString() });
+  }
+  const updates = ships.map((s, i) => tracking(s, 1, { tracking: `TEST-UPD-${i}` }));
+  for (let i = 0; i < updates.length; i += 4) {
+    await deliver(ctx, "order.tracking_updated", updates.slice(i, i + 4), i === 0 ? null : `t${i}`, `t${i + 4}`);
+  }
+
+  let used = 0;
+  let userCalls = 0;
+  const take = (name) => {
+    used++;
+    if (used > BRIDGE_LIMIT) throw new Error(`Failed owner lookup run call ${used} exceeded ${BRIDGE_LIMIT} (${name})`);
+  };
+  const failingUsers = {
+    async list() {
+      userCalls++;
+      throw new Error("users service unavailable");
+    },
+    get: ctx.users.get,
+    getByEmail: ctx.users.getByEmail,
+  };
+  const capped = {
+    ...ctx,
+    kv: metered(ctx.kv, take),
+    storage: { emails: metered(ctx.storage.emails, take) },
+    media: metered(ctx.media, take),
+    users: metered(failingUsers, take),
+    email: metered(ctx.email, take),
+  };
+  await run(capped);
+  assert.ok(used <= BRIDGE_LIMIT, `failed lookup run used ${used} > ${BRIDGE_LIMIT}`);
+  assert.ok(userCalls > 0, "users.list should have been attempted");
+  for (const u of updates) {
+    assert.equal((await row(ctx, u.id)).state, "waiting");
+    assert.equal((await row(ctx, u.id)).tries, 0);
+  }
 });
