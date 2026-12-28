@@ -1,6 +1,6 @@
 import type { PluginContext, SandboxedPlugin } from "emdash/plugin";
 import { storeEmailsAdmin } from "./admin.js";
-import { sendDue } from "./emails.js";
+import { SEND_TIMEOUT_MS, sendDue } from "./emails.js";
 import { courierInbox } from "./inbox.js";
 import { logo } from "./logo.js";
 
@@ -34,7 +34,7 @@ const plugin: SandboxedPlugin = {
       await ensureSendTask(ctx, true);
     },
     // Up to 10 emails handed to the store's sender in one run, which outlasts EmDash's default 5 seconds.
-    cron: { timeout: 25_000, handler: async (event, ctx) => {
+    cron: { timeout: SEND_TIMEOUT_MS, handler: async (event, ctx) => {
       if (event.name === SEND_TASK) await sendDue(ctx);
     } },
   },
