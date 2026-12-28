@@ -13,15 +13,20 @@ const MINUTE = 60_000;
 /** Moves a waiting email's next try to now, as if its wait were over. */
 const due = async (ctx, id) => { const r = await row(ctx, id); await ctx.storage.emails.put(id, { ...r, nextTry: new Date().toISOString() }); };
 
-test("the inbox wants all three of Commerce's topics, each from its own bookmark", async () => {
+test("the inbox wants all four of Commerce's topics, each from its own bookmark", async () => {
   const ctx = store();
   const { wants } = await call(ctx, { op: "wants" });
   assert.deepEqual(wants.map(want => [want.from, want.topic, want.after, want.limit]), [
-    ["dinkus-commerce", "order.paid", null, 25], ["dinkus-commerce", "order.shipped", null, 8], ["dinkus-commerce", "cart.left", null, 25]]);
+    ["dinkus-commerce", "order.paid", null, 25],
+    ["dinkus-commerce", "order.shipped", null, 8],
+    ["dinkus-commerce", "order.tracking_updated", null, 4],
+    ["dinkus-commerce", "cart.left", null, 25],
+  ]);
   assert.deepEqual(await deliver(ctx, "order.paid", [paid()], null, "b1"), { courier: 1, saved: 1, moved: true });
   const again = await call(ctx, { op: "wants" });
   assert.equal(again.wants[0].after, "b1");
   assert.equal(again.wants[1].after, null);
+  assert.equal(again.wants[2].after, null);
 });
 
 test("the inbox refuses signed-in callers, other senders and unknown topics", async () => {

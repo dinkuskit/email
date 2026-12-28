@@ -23,12 +23,49 @@ export interface ShippedNews {
   orderId: string; number: number | null; test: boolean; email: string | null; name: string | null;
   carrier: string | null; tracking: string | null; lines: Line[]; moreLines: number;
 }
+/** A normalized carrier/tracking pair for material-change comparison. */
+export interface TrackingPair { carrier: string; tracking: string }
+/** A post-send tracking update carried on its own courier topic. */
+export interface TrackingNews extends ShippedNews {
+  seq: number; updatedAt: string;
+}
 /** A cart was left: the abandoned-cart email, when the owner's choice allows it. */
 export interface CartNews { email: string; ticked: boolean; link: string; stopLink: string; lines: Line[] | null; moreLines: number }
 
-export type Kind = "order" | "shipped" | "cart";
+export type Kind = "order" | "shipped" | "tracking" | "cart";
 export const SENDER = "dinkus-commerce";
-export const TOPICS: Record<string, Kind> = { "order.paid": "order", "order.shipped": "shipped", "cart.left": "cart" };
+export const TOPICS: Record<string, Kind> = {
+  "order.paid": "order",
+  "order.shipped": "shipped",
+  "order.tracking_updated": "tracking",
+  "cart.left": "cart",
+};
+
+export const normalizeCarrier = (value: string | null | undefined): string =>
+  typeof value === "string" ? value.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase() : "";
+export const normalizeTracking = (value: string | null | undefined): string =>
+  typeof value === "string" ? value.normalize("NFKC").replace(/\s+/g, "").toUpperCase() : "";
+export const normalizePair = (carrier: string | null | undefined, tracking: string | null | undefined): TrackingPair =>
+  ({ carrier: normalizeCarrier(carrier), tracking: normalizeTracking(tracking) });
+export const samePair = (a: TrackingPair | null | undefined, b: TrackingPair | null | undefined): boolean =>
+  Boolean(a && b && a.carrier === b.carrier && a.tracking === b.tracking);
+export const isMaterialTrackingChange = (
+  carrier: string | null | undefined,
+  tracking: string | null | undefined,
+  previous: TrackingPair | null | undefined,
+): boolean => {
+  const next = normalizePair(carrier, tracking);
+  return next.tracking !== "" && !samePair(next, previous);
+};
+
+/** Irreversible per-order digest so settled rows retain zero reconstructable tracking data. */
+export async function trackingDigest(orderId: string, pair: TrackingPair): Promise<string> {
+  const payload = new TextEncoder().encode(JSON.stringify([orderId, pair.carrier, pair.tracking]));
+  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", payload));
+  let hex = "";
+  for (const byte of bytes) hex += byte.toString(16).padStart(2, "0");
+  return hex;
+}
 /** Commerce keeps each item under the courier's 8 KB by dropping lines and says how many it left out (moreLines). */
 const LINES_MAX = 100;
 
@@ -96,6 +133,17 @@ export function shippedNews(data: unknown): ShippedNews | null {
   const moreLines = data.moreLines === undefined ? 0 : count(data.moreLines, 0, 100_000);
   if (!parts || !items || (data.carrier && !carrier) || (data.tracking && !tracking) || moreLines === null || items.length + moreLines === 0) return null;
   return { ...parts, carrier, tracking, lines: items, moreLines };
+}
+
+export function trackingNews(data: unknown, fallbackAt?: string): TrackingNews | null {
+  if (!record(data)) return null;
+  const base = shippedNews(data);
+  const seq = count(data.seq, 1, 1_000_000);
+  const rawUpdatedAt = data.updatedAt === undefined ? fallbackAt : data.updatedAt;
+  const updatedAt = typeof rawUpdatedAt === "string" && rawUpdatedAt.length <= 40 && !Number.isNaN(Date.parse(rawUpdatedAt))
+    ? new Date(rawUpdatedAt).toISOString() : null;
+  if (!base || seq === null || !updatedAt) return null;
+  return { ...base, seq, updatedAt };
 }
 
 /**

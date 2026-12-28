@@ -1,12 +1,13 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
-import { emails, keepLaterShipment, received } from "./emails.js";
+import { emails, keepLaterShipment, keepTrackingUpdate, received } from "./emails.js";
 import { SENDER, TOPICS } from "./news.js";
+import { shippingOn } from "./settings.js";
 
 /**
  * Store emails' courier inbox (dinkuskit/courier docs/doors.md). EmDash plugins cannot call each other,
  * so the store's courier carries Commerce's news here about once a minute: an order paid, an order
- * shipped, a cart left. Everything stays in the store's own database; no address leaves it except
- * to the store's own email sender.
+ * shipped, tracking updated, a cart left. Everything stays in the store's own database; no address
+ * leaves it except to the store's own email sender.
  */
 /** A refusal in the shape of EmDash's own route error; the sandbox passes only its words on, so the code leads them. */
 class PluginRouteError extends Error {
@@ -20,10 +21,12 @@ export const COURIER = 1;
 // Cloudflare sandbox's 30-call default, with room left over for the bookmark.
 const BATCH = 25;
 const SHIPMENT_BATCH = 8;
+const TRACKING_BATCH = 4;
 const MAX_ITEMS = 100;
 const LAST_VISIT = "courier:last-visit";
 const LAST_NEWS = "courier:last-news";
 const bookmark = (topic: string) => `courier:after:${encodeURIComponent(SENDER)}:${encodeURIComponent(topic)}`;
+const ACTIVATED_TRACKING = `courier:activated:${SENDER}:order.tracking_updated`;
 /** A run is due every minute; five quiet minutes means the courier is late. */
 const LATE_AFTER_MS = 5 * 60_000;
 
@@ -42,36 +45,64 @@ function request(route: SandboxedRouteContext): Record<string, unknown> {
 export async function courierInbox(route: SandboxedRouteContext, ctx: PluginContext): Promise<unknown> {
   const input = request(route);
   if (input.op === "wants") {
-    await ctx.kv.set(LAST_VISIT, new Date().toISOString());
+    const nowIso = new Date().toISOString();
+    await ctx.kv.set(LAST_VISIT, nowIso);
     const wants = [];
     for (const [topic, kind] of Object.entries(TOPICS)) {
       const after = await ctx.kv.get<unknown>(bookmark(topic));
-      wants.push({ from: SENDER, topic, after: typeof after === "string" ? after : null, limit: kind === "shipped" ? SHIPMENT_BATCH : BATCH });
+      const cursor = typeof after === "string" ? after : null;
+      if (kind === "tracking" && cursor === null) {
+        const activated = await ctx.kv.get<unknown>(ACTIVATED_TRACKING);
+        if (typeof activated !== "string" || Number.isNaN(Date.parse(activated))) {
+          await ctx.kv.set(ACTIVATED_TRACKING, nowIso);
+        }
+      }
+      const limit = kind === "shipped" ? SHIPMENT_BATCH : kind === "tracking" ? TRACKING_BATCH : BATCH;
+      wants.push({ from: SENDER, topic, after: cursor, limit });
     }
     return { courier: COURIER, wants };
   }
   if (input.op !== "deliver") throw new PluginRouteError("BAD_COURIER_REQUEST", "An inbox answers \"wants\" and \"deliver\".", 400);
   const { from, topic, items } = input;
   const kind = typeof topic === "string" && Object.hasOwn(TOPICS, topic) ? TOPICS[topic] : undefined;
-  if (from !== SENDER || !kind) throw new PluginRouteError("UNWANTED_TOPIC", "Store emails takes order.paid, order.shipped and cart.left from Commerce.", 400);
+  if (from !== SENDER || !kind) throw new PluginRouteError("UNWANTED_TOPIC", "Store emails takes order.paid, order.shipped, order.tracking_updated and cart.left from Commerce.", 400);
   if (!Array.isArray(items) || items.length > MAX_ITEMS) throw new PluginRouteError("BAD_COURIER_REQUEST", "A delivery needs at most 100 items.", 400);
   const after = typeof input.after === "string" ? input.after : null, next = typeof input.next === "string" ? input.next : null;
   const key = bookmark(topic as string);
   const before = await ctx.kv.getVersioned<unknown>(key);
   const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  let activatedAt = nowIso;
+  let shippingEnabled = true;
+  if (kind === "tracking") {
+    const savedActivated = await ctx.kv.get<unknown>(ACTIVATED_TRACKING);
+    if (typeof savedActivated === "string" && !Number.isNaN(Date.parse(savedActivated))) {
+      activatedAt = savedActivated;
+    } else {
+      await ctx.kv.set(ACTIVATED_TRACKING, nowIso);
+    }
+    shippingEnabled = await shippingOn(ctx);
+  }
   let origin = "";
   try { origin = new URL(ctx.url("/")).origin; } catch { /* no site address: cart links cannot be checked, so cart news is kept as unreadable */ }
   let saved = 0, revisit = false;
+  const trackingRetries = { left: 2 };
   for (const item of items) {
     const id = record(item) && typeof item.id === "string" && item.id.length > 0 && item.id.length <= 200 ? item.id : null;
     const at = record(item) ? when(item.at) : null;
     if (!id || !at) continue;
+    const delivery = { id, at, data: (item as Record<string, unknown>).data };
+    if (kind === "tracking") {
+      const outcome = await keepTrackingUpdate(ctx, id, delivery, activatedAt, shippingEnabled, now, trackingRetries);
+      if (outcome === "saved") saved++;
+      if (outcome === "revisit") revisit = true;
+      continue;
+    }
     // Stored when the id is new, so a repeated delivery never creates a second email.
     // A shipping email that still waits takes a later shipment under that id. The write lands
     // only while the row still waits, so a send that has claimed it is not overwritten.
     // Three missed writes, with the row still waiting on an older shipment, fail this delivery
     // before the bookmark below can move.
-    const delivery = { id, at, data: (item as Record<string, unknown>).data };
     if ((await emails(ctx).compareAndSet(id, null, received(kind, delivery, origin, now))).applied) {
       saved++;
       continue;
