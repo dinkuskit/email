@@ -187,6 +187,30 @@ test("toggle off skips immediately and never sends when re-enabled", async () =>
   await ctx.kv.set("state:shipping-on", true);
   await run(ctx);
   assert.equal(ctx.sent.length, 1);
+
+  // Missing parent while shipping is off settles immediately instead of revisiting after re-enable.
+  const orphanCtx = store();
+  await orphanCtx.kv.set(ACTIVATED_KEY, new Date(Date.now() - 2 * MINUTE).toISOString());
+  await orphanCtx.kv.set("state:shipping-on", false);
+  const lateShip = shipped({ carrier: "USPS", tracking: "ORPHAN-1" });
+  const earlyUpd = tracking(lateShip, 1, { carrier: "UPS", tracking: "ORPHAN-2" });
+  const offRes = await deliver(orphanCtx, "order.tracking_updated", [earlyUpd], null, "t1");
+  assert.equal(offRes.saved, 0);
+  assert.equal(offRes.moved, true);
+  assert.equal((await row(orphanCtx, earlyUpd.id)).state, "skipped");
+  assert.match((await row(orphanCtx, earlyUpd.id)).reason, /off/);
+
+  await orphanCtx.kv.set("state:shipping-on", true);
+  await deliver(orphanCtx, "order.shipped", [lateShip], null, "s1");
+  await run(orphanCtx);
+  const lateParent = await row(orphanCtx, lateShip.id);
+  await orphanCtx.storage.emails.put(lateShip.id, { ...lateParent, sentAt: new Date(Date.now() - MINUTE).toISOString() });
+  const replayRes = await deliver(orphanCtx, "order.tracking_updated", [earlyUpd], null, "t1");
+  assert.equal(replayRes.saved, 0);
+  assert.equal(replayRes.moved, false);
+  assert.equal((await row(orphanCtx, earlyUpd.id)).state, "skipped");
+  await run(orphanCtx);
+  assert.equal(orphanCtx.sent.length, 1, "disabled update must not send after parent arrives and toggle turns on");
 });
 
 test("A -> B -> A revert supersedes waiting B and defers while B is in-flight", async () => {

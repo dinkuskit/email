@@ -363,6 +363,10 @@ export async function keepTrackingUpdate(
     const parentStored = await emails(ctx).getVersioned(parentId);
     const parent = parentStored?.value as EmailRecord | undefined;
     if (!parentStored || !parent) {
+      if (!shippingEnabled) {
+        await storeSkip("Not sent: shipping confirmations are off", "disabled");
+        return "done";
+      }
       if (now - updatedMs < NO_PARENT_WAIT_MS) return "revisit";
       await storeSkip("Not sent: no initial shipping confirmation", "no_parent");
       return "done";
