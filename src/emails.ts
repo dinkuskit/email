@@ -446,10 +446,15 @@ export async function ownerAddress(ctx: PluginContext): Promise<string | null> {
 }
 
 /** How every email looks today, from the owner's styling and the store's own addresses. */
-export async function look(ctx: PluginContext): Promise<Look> {
+export async function look(ctx: PluginContext, countOp?: () => void): Promise<Look> {
+  countOp?.();
   const style = await styling(ctx);
   // A logo can be deleted in Media without updating the saved styling.
-  const logo = style.logo ? await ctx.media?.get(style.logo).catch(() => null) : null;
+  let logo = null;
+  if (style.logo && ctx.media) {
+    countOp?.();
+    logo = await ctx.media.get(style.logo).catch(() => null);
+  }
   const home = ctx.url("/");
   let host = "";
   try { host = new URL(home).host; } catch { /* a site that does not know its address: the run refuses to send */ }
@@ -554,12 +559,13 @@ async function reconcileExpiredClaim(
 }
 
 /** Why a waiting email will not go out after all, under the owner's choices now; null when it should go. */
-async function stopped(ctx: PluginContext, record: EmailRecord, now: number, shippingEnabled?: boolean): Promise<string | null> {
+async function stopped(ctx: PluginContext, record: EmailRecord, now: number, shippingEnabled?: boolean, countOp?: () => void): Promise<string | null> {
   if (now - Date.parse(record.receivedAt) > GIVE_UP_MS) return "Not sent: it could not go out for 3 days";
-  if ((record.kind === "shipped" || record.kind === "tracking") && !(shippingEnabled ?? await shippingOn(ctx))) {
+  if ((record.kind === "shipped" || record.kind === "tracking") && !(shippingEnabled ?? (countOp?.(), await shippingOn(ctx)))) {
     return "Not sent: shipping confirmations are off";
   }
   if (record.kind === "cart") {
+    countOp?.();
     const mode = await cartMode(ctx);
     if (mode === "off") return "Not sent: cart emails are off";
     if (mode === "ticked" && !(record.news as CartNews).ticked) return "Not sent: the shopper did not tick the box";
@@ -602,8 +608,7 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
   const iso = new Date(now).toISOString();
   const page = await emails(ctx).query({ where: { state: "waiting", nextTry: { lte: iso } }, orderBy: { nextTry: "asc" }, limit: RUN_MAX }); ops++;
   if (page.items.length === 0) return result;
-  const looks = result.reason ? null : await look(ctx);
-  if (looks) ops += 2; // styling kv read + optional media.get
+  const looks = result.reason ? null : await look(ctx, countOp);
   let owner: string | null | undefined;
   let shippingEnabled: boolean | undefined;
   let trackingClaims = 0;
@@ -617,16 +622,17 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
   };
   for (const { id } of page.items) {
     // Stop reading further rows once tracking send budget is exhausted (zero tail reads over the cap).
-    if (trackingSeen && (trackingClaims >= TRACKING_RUN_MAX || ops + 8 > 29)) break;
+    if (trackingSeen && (trackingClaims >= TRACKING_RUN_MAX || ops + 8 > 30)) break;
     const stored = await emails(ctx).getVersioned(id); ops++;
     const record = stored?.value as EmailRecord | undefined;
     if (!stored || !record || record.state !== "waiting" || !record.news || !(record.nextTry! <= iso)) continue;
     const isTracking = record.kind === "tracking";
     if (isTracking) {
       trackingSeen = true;
-      if (trackingClaims >= TRACKING_RUN_MAX || ops + 7 > 29) break;
+      // Reserve full room for readShipping (optional 1) + parent read (1) + reserve (1) + claim (1) + send (1) + finalize/recovery (3).
+      if (trackingClaims >= TRACKING_RUN_MAX || ops + (shippingEnabled === undefined ? 8 : 7) > 30) break;
     }
-    let reason = await stopped(ctx, record, now, (record.kind === "shipped" || isTracking) ? await readShipping() : undefined);
+    let reason = await stopped(ctx, record, now, (record.kind === "shipped" || isTracking) ? await readShipping() : undefined, countOp);
     if (!reason && (result.reason || !sender || !looks)) continue; // waits for a sender
 
     let parentId: string | undefined;
@@ -657,8 +663,8 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
         else if (activeUpdateClaim(parent, now) && parent.claimedSeq !== trackingSeq) continue;
       }
       if (!reason && parentStored && parent) {
-        // Re-check remaining budget after any reconciliation/parent reads before reserving & sending.
-        if (ops + 6 > 29) break;
+        // Reserve full settlement/recovery capacity (reserve + claim + send + restore + release) before claiming the child.
+        if (ops + (record.test && owner === undefined ? 7 : 6) > 30) break;
         let to = record.test ? null : tNews.email;
         if (record.test) {
           try {
@@ -742,12 +748,13 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
 
     let to = record.test ? null : (record.news as { email: string | null }).email;
     if (!reason && record.test) {
-      owner ??= await ownerAddress(ctx);
+      if (owner === undefined) { owner = await ownerAddress(ctx); ops++; }
       to = owner;
       if (!to) reason = "Not sent: no Administrator address for a test order";
     }
     if (reason) {
       if (isTracking) ctx.log.info("Tracking update skipped", { reason });
+      ops++;
       if ((await emails(ctx).compareAndSet(id, stored.revision, settle(record, { state: "skipped", reason, updatedAt: iso }))).applied) result.skipped++;
       continue;
     }
@@ -758,10 +765,12 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
     const claimed = settle(record, { state: "sent", sentAt: iso, updatedAt: iso, tries, ...extra });
     delete claimed.reason;
     delete claimed.notified;
+    ops++;
     const claim = await emails(ctx).compareAndSet(id, stored.revision, claimed);
     if (!claim.applied) continue;
     let refusal: unknown = null;
     try {
+      ops++;
       await sender!.send({ to: to!, ...message(record, looks!) });
     } catch (error) {
       refusal = error ?? new Error("refused");
@@ -773,6 +782,7 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
     let change: EmailRecord;
     if (record.kind === "cart" && STOPPED.test(words)) {
       result.skipped++;
+      ops++;
       await emails(ctx).compareAndSet(id, claim.revision, { ...unsent, state: "skipped", reason: "Not sent: the shopper stopped cart emails" });
       continue;
     }
@@ -780,8 +790,10 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
     if (!outcome && missingProvider(refusal)) {
       // No handoff was possible. Restore this claim's original deadline, contents and retry count.
       // Keep checking the rest of the page for expiry and opt-outs, but don't probe the sender again.
+      ops++;
       await emails(ctx).compareAndSet(id, claim.revision, record);
       result.reason = "no-sender";
+      ops++;
       await ctx.kv.set(NO_SENDER, true);
       continue;
     }
@@ -798,6 +810,7 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
       change = { ...unsent, news: record.news, state: "waiting", nextTry: new Date(now + RETRY_MINUTES[tries - 1]! * MINUTE).toISOString(), reason: "Failed, trying again" };
     }
     // Only this run's own claim is turned back; a write that loses a race leaves the content dropped.
+    ops++;
     await emails(ctx).compareAndSet(id, claim.revision, change);
   }
   return result;

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import plugin from "../dist/plugin.mjs";
-import { courier, shipped, store } from "./store.mjs";
+import { courier, paid, shipped, store } from "./store.mjs";
 
 const door = plugin.routes["courier/inbox"];
 const call = (ctx, input) => door.handler(courier(input), ctx);
@@ -470,4 +470,58 @@ test("settled rows drop raw tracking data, equal-seq replay finishes missing chi
   }
   assert.equal(backlog.sent.length, 20, "10 initial + 10 tracking updates sent across 4 ticks");
   assert.ok(perTick.every((n) => n <= 28), `per-tick calls: ${perTick.join(", ")}`);
+});
+
+test("mixed ordinary confirmations with refusals plus tracking update stays <= 30 calls and never claims without send room", async () => {
+  const ctx = store();
+  await ctx.kv.set(ACTIVATED_KEY, new Date(Date.now() - 2 * MINUTE).toISOString());
+  const ship = shipped({ carrier: "USPS", tracking: "MIX-ORIG" });
+  await deliver(ctx, "order.shipped", [ship], null, "s1");
+  await run(ctx);
+  const parent = await row(ctx, ship.id);
+  await ctx.storage.emails.put(ship.id, { ...parent, sentAt: new Date(Date.now() - MINUTE).toISOString() });
+
+  const oldTs = new Date(Date.now() - 2 * MINUTE).toISOString();
+  const ordinaries = Array.from({ length: 6 }, (_, i) =>
+    paid({}, new Date(Date.parse(oldTs) + i * 1000).toISOString()),
+  );
+  await deliver(ctx, "order.paid", ordinaries, null, "p6");
+  // Place all 6 ordinary confirmations strictly ahead of the tracking update in nextTry order.
+  for (let i = 0; i < ordinaries.length; i++) {
+    const oRow = await row(ctx, ordinaries[i].id);
+    await ctx.storage.emails.put(ordinaries[i].id, {
+      ...oRow,
+      nextTry: new Date(Date.now() - 20_000 + i * 1000).toISOString(),
+    });
+  }
+  const upd = tracking(ship, 1, { carrier: "UPS", tracking: "MIX-NEW" });
+  await deliver(ctx, "order.tracking_updated", [upd], null, "t1");
+  const uRow = await row(ctx, upd.id);
+  await ctx.storage.emails.put(upd.id, { ...uRow, nextTry: new Date(Date.now() - 1000).toISOString() });
+
+  // First 2 ordinary confirmations suffer explicit SMTP 451 refusals; next 4 succeed (25 bridge calls).
+  ctx.fail.push("451 temporary refusal", "451 temporary refusal");
+  let used = 0;
+  const take = (name) => {
+    used++;
+    if (used > BRIDGE_LIMIT) throw new Error(`Mixed run call ${used} exceeded ${BRIDGE_LIMIT} (${name})`);
+  };
+  const capped = {
+    ...ctx,
+    kv: metered(ctx.kv, take),
+    storage: { emails: metered(ctx.storage.emails, take) },
+    media: metered(ctx.media, take),
+    email: metered(ctx.email, take),
+  };
+  await run(capped);
+  assert.ok(used <= BRIDGE_LIMIT, `mixed run used ${used}`);
+  // The tracking update must remain unclaimed and waiting (never claimed as sent without send headroom).
+  assert.equal((await row(ctx, upd.id)).state, "waiting");
+  assert.equal((await row(ctx, upd.id)).tries, 0);
+  assert.equal((await row(ctx, ship.id)).claimUntil, undefined);
+
+  // Next tick sends the deferred tracking update cleanly.
+  await run(ctx);
+  assert.equal((await row(ctx, upd.id)).state, "sent");
+  assert.match(ctx.sent.at(-1).text, /MIX-NEW/);
 });
