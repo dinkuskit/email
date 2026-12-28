@@ -1,4 +1,4 @@
-import type { Address, CartNews, Line, Money, OrderNews, ShippedNews } from "./news.js";
+import type { Address, CartNews, Line, Money, OrderNews, ShippedNews, TrackingNews } from "./news.js";
 import type { Styling } from "./settings.js";
 
 /**
@@ -199,6 +199,33 @@ export function shippingConfirmation(look: Look, order: ShippedNews, test = fals
   const text = [
     ...(test ? [TEST_NOTE, ""] : []),
     "Your order is on its way", "", lead, ...(facts.length ? ["", ...facts] : []), "",
+    ...(link ? [`Track your package: ${link}`] : look.trackOrder ? [`View your order: ${look.trackOrder}`] : []), "",
+    items.text, look.footer, look.store,
+  ].join("\n");
+  return { subject, text, html };
+}
+
+/** A post-send tracking update email. Escaped inline-style HTML plus plain text, zero tracking pixels. */
+export function trackingUpdatedEmail(look: Look, order: TrackingNews, test = false): Message {
+  look = shown(look);
+  const mark = test ? "[Test] " : "";
+  const subject = singleLine(order.number === null ? `${mark}Updated tracking for your order` : `${mark}Updated tracking for Order #${order.number}`);
+  const carrier = order.carrier ? singleLine(order.carrier) : "";
+  const tracking = order.tracking ? singleLine(order.tracking) : "";
+  const link = webUrl(trackingLink(carrier || null, tracking || null) ?? "");
+  const facts = [carrier ? `Carrier: ${carrier}` : "", tracking ? `Tracking number: ${tracking}` : ""].filter(Boolean);
+  const items = itemRows(order.lines, order.moreLines, false);
+  const title = "Your tracking information has changed";
+  const lead = "Your shipping details have been updated. Use the tracking information below to follow your package.";
+  const html = frame(look, subject,
+    (test ? paragraph(TEST_NOTE) : "") +
+    heading(title) + paragraph(lead) +
+    (facts.length ? `<p style="margin:0 0 20px">${facts.map(escape).join("<br>")}</p>` : "") +
+    button(look, link ? "Track your package" : "View your order", link ?? look.trackOrder) +
+    `${TABLE}border-collapse:collapse;margin:0 0 8px">${items.html}</table>`);
+  const text = [
+    ...(test ? [TEST_NOTE, ""] : []),
+    title, "", lead, ...(facts.length ? ["", ...facts] : []), "",
     ...(link ? [`Track your package: ${link}`] : look.trackOrder ? [`View your order: ${look.trackOrder}`] : []), "",
     items.text, look.footer, look.store,
   ].join("\n");
