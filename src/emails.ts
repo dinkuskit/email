@@ -15,7 +15,7 @@ import {
   type TrackingPair,
 } from "./news.js";
 import { cartReminder, orderConfirmation, shippingConfirmation, trackingUpdatedEmail, whiteContrast, type Look, type Message } from "./render.js";
-import { cartMode, shippingOn, styling } from "./settings.js";
+import { cartMode, shippingOn, styling, type CartMode } from "./settings.js";
 
 /**
  * Every email Store emails sends or decides not to send, one record per item of courier news, kept by
@@ -76,6 +76,12 @@ export const LATE_MS = DAY;
 export const GIVE_UP_MS = 3 * DAY;
 /** Waits between tries after a failed hand-over: 1, 5, 15 and 60 minutes, then it is given up on. */
 export const RETRY_MINUTES = [1, 5, 15, 60];
+/** EmDash sandbox per-invocation bridge call hard limit. */
+export const BRIDGE_HARD_CAP = 30;
+/** Target bridge call ceiling per sendDue run, leaving headroom below the 30-call sandbox cap. */
+export const BRIDGE_TARGET = 28;
+/** Calls reserved before admitting sends so every sendDue tick guarantees expired-log pruning progress. */
+export const PRUNE_RESERVE = 2;
 /** Emails handed to the sender in one run; a run is due every minute. */
 export const RUN_MAX = 10;
 /** Tracking update emails handed to the sender in one run, keeping bridge calls <= 28. */
@@ -485,15 +491,49 @@ function message(record: EmailRecord, looks: Look): Message {
   return cartReminder(looks, news as CartNews);
 }
 
+function meterService<T extends object>(target: T, bump: () => void): T {
+  return new Proxy(target, {
+    get(object, prop, receiver) {
+      const value = Reflect.get(object, prop, receiver);
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => {
+        bump();
+        return (value as (...a: unknown[]) => unknown).apply(object, args);
+      };
+    },
+  });
+}
+
+/** Wraps bridged plugin services once per invocation so every RPC increments `ops` accurately. */
+function meterContext(ctx: PluginContext, bump: () => void): PluginContext {
+  const collection = emails(ctx);
+  return {
+    ...ctx,
+    kv: meterService(ctx.kv, bump),
+    storage: { ...ctx.storage, emails: meterService(collection, bump) } as unknown as PluginContext["storage"],
+    ...(ctx.email ? { email: meterService(ctx.email, bump) } : {}),
+    ...(ctx.media ? { media: meterService(ctx.media, bump) } : {}),
+    ...(ctx.users ? { users: meterService(ctx.users, bump) } : {}),
+  };
+}
+
 /** Clear an order-level tracking reservation held by `seq`. */
-async function releaseParentClaim(ctx: PluginContext, parentId: string, seq: number, countOp: () => void): Promise<void> {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    countOp();
+async function releaseParentClaim(
+  ctx: PluginContext,
+  parentId: string,
+  seq: number,
+  initial?: { value: EmailRecord; revision: string },
+  canContinue: () => boolean = () => true,
+): Promise<void> {
+  if (initial && initial.value.claimedSeq === seq) {
+    const { claimedSeq: _c, claimUntil: _u, ...rest } = initial.value;
+    if ((await emails(ctx).compareAndSet(parentId, initial.revision, rest)).applied) return;
+  }
+  for (let attempt = 0; attempt < 2 && canContinue(); attempt++) {
     const stored = await emails(ctx).getVersioned(parentId);
     const parent = stored?.value as EmailRecord | undefined;
     if (!stored || !parent || parent.claimedSeq !== seq) return;
     const { claimedSeq: _c, claimUntil: _u, ...rest } = parent;
-    countOp();
     if ((await emails(ctx).compareAndSet(parentId, stored.revision, rest)).applied) return;
   }
 }
@@ -504,13 +544,10 @@ async function finalizeParentClaim(
   parentId: string,
   seq: number,
   sentDigest: string | undefined,
-  countOp: () => void,
+  initial?: { value: EmailRecord; revision: string },
+  canContinue: () => boolean = () => true,
 ): Promise<boolean> {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    countOp();
-    const stored = await emails(ctx).getVersioned(parentId);
-    const parent = stored?.value as EmailRecord | undefined;
-    if (!stored || !parent) return false;
+  const apply = (parent: EmailRecord): EmailRecord => {
     const prevFinal = parent.lastFinalizedSeq ?? 0;
     const next: EmailRecord = { ...parent };
     if (next.claimedSeq === seq) {
@@ -525,8 +562,16 @@ async function finalizeParentClaim(
         delete next.notified;
       }
     }
-    countOp();
-    if ((await emails(ctx).compareAndSet(parentId, stored.revision, next)).applied) return true;
+    return next;
+  };
+  if (initial) {
+    if ((await emails(ctx).compareAndSet(parentId, initial.revision, apply(initial.value))).applied) return true;
+  }
+  for (let attempt = 0; attempt < 2 && canContinue(); attempt++) {
+    const stored = await emails(ctx).getVersioned(parentId);
+    const parent = stored?.value as EmailRecord | undefined;
+    if (!stored || !parent) return false;
+    if ((await emails(ctx).compareAndSet(parentId, stored.revision, apply(parent))).applied) return true;
   }
   return false;
 }
@@ -538,7 +583,7 @@ async function reconcileExpiredClaim(
   parentStored: { value: unknown; revision: string },
   orderId: string,
   currentSeq: number,
-  countOp: () => void,
+  countOp?: () => void,
 ): Promise<{ value: unknown; revision: string } | null> {
   const parent = parentStored.value as EmailRecord;
   const crashedSeq = parent.claimedSeq;
@@ -546,7 +591,7 @@ async function reconcileExpiredClaim(
   let shouldFinalize = false;
   let crashedDigest: string | undefined;
   if (crashedSeq !== currentSeq) {
-    countOp();
+    countOp?.();
     const claimed = await emails(ctx).getVersioned(childIdOf(orderId, crashedSeq));
     const claimedRec = claimed?.value as EmailRecord | undefined;
     if (claimedRec && (claimedRec.state === "sent" || claimedRec.state === "unknown")) {
@@ -565,21 +610,26 @@ async function reconcileExpiredClaim(
       delete next.notified;
     }
   }
-  countOp();
+  countOp?.();
   if (!(await emails(ctx).compareAndSet(parentId, parentStored.revision, next)).applied) return null;
-  countOp();
+  countOp?.();
   return emails(ctx).getVersioned(parentId);
 }
 
 /** Why a waiting email will not go out after all, under the owner's choices now; null when it should go. */
-async function stopped(ctx: PluginContext, record: EmailRecord, now: number, shippingEnabled?: boolean, countOp?: () => void): Promise<string | null> {
+async function stopped(
+  ctx: PluginContext,
+  record: EmailRecord,
+  now: number,
+  getShipping: () => Promise<boolean>,
+  getCartMode: () => Promise<CartMode>,
+): Promise<string | null> {
   if (now - Date.parse(record.receivedAt) > GIVE_UP_MS) return "Not sent: it could not go out for 3 days";
-  if ((record.kind === "shipped" || record.kind === "tracking") && !(shippingEnabled ?? (countOp?.(), await shippingOn(ctx)))) {
+  if ((record.kind === "shipped" || record.kind === "tracking") && !(await getShipping())) {
     return "Not sent: shipping confirmations are off";
   }
   if (record.kind === "cart") {
-    countOp?.();
-    const mode = await cartMode(ctx);
+    const mode = await getCartMode();
     if (mode === "off") return "Not sent: cart emails are off";
     if (mode === "ticked" && !(record.news as CartNews).ticked) return "Not sent: the shopper did not tick the box";
   }
@@ -606,235 +656,274 @@ export interface RunResult { sent: number; failed: number; skipped: number; reas
  * site's address nothing is sent, but emails still give up after 3 days, or when the owner's choices
  * no longer want them, and their content is dropped.
  */
-export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<RunResult> {
+export async function sendDue(rawCtx: PluginContext, now = Date.now()): Promise<RunResult> {
   const result: RunResult = { sent: 0, failed: 0, skipped: 0 };
   let ops = 0;
-  const countOp = () => { ops += 1; };
-  ops += await prune(ctx, now);
+  const ctx = meterContext(rawCtx, () => { ops += 1; });
+  const sendTarget = BRIDGE_TARGET - PRUNE_RESERVE;
+  const sendHardCap = BRIDGE_HARD_CAP - PRUNE_RESERVE;
+  const canReserve = (targetCalls: number, hardCalls = targetCalls) =>
+    ops + targetCalls <= sendTarget && ops + hardCalls <= sendHardCap;
+  const canKeepWorkingParent = () => ops + 2 <= sendHardCap;
+
   const sender = ctx.email;
-  await ctx.kv.set(NO_SENDER, !sender); ops++;
+  await ctx.kv.set(NO_SENDER, !sender);
   // Links in an email must be whole web addresses; a site that does not know its own would send dead ones.
   const addressed = /^https?:\/\/[^/]/.test(ctx.url("/"));
-  await ctx.kv.set(NO_ADDRESS, !addressed); ops++;
+  await ctx.kv.set(NO_ADDRESS, !addressed);
   if (!sender) result.reason = "no-sender";
   else if (!addressed) result.reason = "no-address";
   const iso = new Date(now).toISOString();
-  const page = await emails(ctx).query({ where: { state: "waiting", nextTry: { lte: iso } }, orderBy: { nextTry: "asc" }, limit: RUN_MAX }); ops++;
-  if (page.items.length === 0) return result;
-  const looks = result.reason ? null : await look(ctx, countOp);
-  let owner: string | null | undefined;
-  let shippingEnabled: boolean | undefined;
-  let trackingClaims = 0;
-  let trackingSeen = false;
-  const readShipping = async () => {
-    if (shippingEnabled === undefined) {
-      shippingEnabled = await shippingOn(ctx);
-      ops++;
-    }
-    return shippingEnabled;
-  };
-  for (const { id } of page.items) {
-    // Stop reading further rows once tracking send budget is exhausted (zero tail reads over the cap).
-    if (trackingSeen && (trackingClaims >= TRACKING_RUN_MAX || ops + 8 > 30)) break;
-    const stored = await emails(ctx).getVersioned(id); ops++;
-    const record = stored?.value as EmailRecord | undefined;
-    if (!stored || !record || record.state !== "waiting" || !record.news || !(record.nextTry! <= iso)) continue;
-    const isTracking = record.kind === "tracking";
-    if (isTracking) {
-      trackingSeen = true;
-      // Reserve full room for readShipping (optional 1) + parent read (1) + reserve (1) + claim (1) + send (1) + finalize/recovery (3).
-      if (trackingClaims >= TRACKING_RUN_MAX || ops + (shippingEnabled === undefined ? 8 : 7) > 30) break;
-    }
-    let reason = await stopped(ctx, record, now, (record.kind === "shipped" || isTracking) ? await readShipping() : undefined, countOp);
-    if (!reason && (result.reason || !sender || !looks)) continue; // waits for a sender
-
-    let parentId: string | undefined;
-    let trackingSeq = 0;
-    let trackingPair: TrackingPair | undefined;
-    let trackingHash: string | undefined;
-    if (!reason && isTracking) {
-      const tNews = record.news as TrackingNews;
-      trackingSeq = tNews.seq;
-      trackingPair = normalizePair(tNews.carrier, tNews.tracking);
-      trackingHash = await trackingDigest(tNews.orderId, trackingPair);
-      parentId = parentIdOf(tNews.orderId);
-      let parentStored = await emails(ctx).getVersioned(parentId); ops++;
-      let parent = parentStored?.value as EmailRecord | undefined;
-      if (!parentStored || !parent) {
-        reason = "Not sent: no initial shipping confirmation";
-      } else {
-        if (parent.claimedSeq !== undefined && (!parent.claimUntil || Date.parse(parent.claimUntil) <= now)) {
-          parentStored = await reconcileExpiredClaim(ctx, parentId, parentStored, tNews.orderId, trackingSeq, countOp);
-          parent = parentStored?.value as EmailRecord | undefined;
-          if (!parentStored || !parent) continue;
-        }
-        if (trackingSeq < (parent.latestSeq ?? 0)) reason = "Not sent: superseded by a newer tracking update";
-        else if (parent.state !== "sent") reason = "Not sent: the initial shipping confirmation was not sent";
-        else if ((parent.updatesSent ?? 0) >= UPDATE_SEND_CAP) reason = "Not sent: tracking update limit (3) reached";
-        else if (trackingPair.tracking === "" || parentMatchesPair(parent, trackingPair, trackingHash)) reason = "Not sent: tracking did not change";
-        else if (activeInitialClaim(parent, now)) continue;
-        else if (activeUpdateClaim(parent, now) && parent.claimedSeq !== trackingSeq) continue;
-      }
-      if (!reason && parentStored && parent) {
-        // Reserve full settlement/recovery capacity (reserve + claim + send + restore + release) before claiming the child.
-        if (ops + (record.test && owner === undefined ? 7 : 6) > 30) break;
-        let to = record.test ? null : tNews.email;
-        if (record.test) {
-          try {
-            if (owner === undefined) owner = await ownerAddress(ctx, countOp);
-            to = owner;
-          } catch {
-            ctx.log.warn("Could not look up Administrator address for a test tracking update; leaving queued");
-            continue;
-          }
-          if (!to) {
-            if ((await emails(ctx).compareAndSet(id, stored.revision, settle(record, { state: "stopped", reason: "Not sent: no Administrator address for a test order", updatedAt: iso }))).applied) {
-              ops++;
-              result.skipped++;
-            }
-            continue;
-          }
-        }
-        const reserved: EmailRecord = { ...parent, claimedSeq: trackingSeq, claimUntil: new Date(now + CLAIM_WINDOW_MS).toISOString() };
-        ops++;
-        if (!(await emails(ctx).compareAndSet(parentId, parentStored.revision, reserved)).applied) continue;
-        trackingClaims++;
-        const tries = record.tries + 1;
-        const claimed = settle(record, { state: "sent", sentAt: iso, updatedAt: iso, tries, notifiedDigest: trackingHash });
-        delete claimed.reason;
-        delete claimed.notified;
-        ops++;
-        const claim = await emails(ctx).compareAndSet(id, stored.revision, claimed);
-        if (!claim.applied) {
-          await releaseParentClaim(ctx, parentId, trackingSeq, countOp);
-          continue;
-        }
-        let refusal: unknown = null;
-        try {
-          ops++;
-          await sender!.send({ to: to!, ...message(record, looks!) });
-        } catch (error) {
-          refusal = error ?? new Error("refused");
-        }
-        if (!refusal) {
-          result.sent++;
-          await finalizeParentClaim(ctx, parentId, trackingSeq, trackingHash, countOp);
-          continue;
-        }
-        const words = refusal instanceof Error ? refusal.message : String(refusal);
-        const { sentAt: _sentAt, ...unsent } = claimed;
-        const outcome = unknownHandoff(refusal);
-        if (!outcome && missingProvider(refusal)) {
-          await emails(ctx).compareAndSet(id, claim.revision, record); ops++;
-          await releaseParentClaim(ctx, parentId, trackingSeq, countOp);
-          result.reason = "no-sender";
-          await ctx.kv.set(NO_SENDER, true); ops++;
-          continue;
-        }
-        result.failed++;
-        if (outcome) {
-          ctx.log.warn("An email's handoff to the store's email sender was not confirmed, so it was not tried again", { kind: record.kind, tries });
-          await emails(ctx).compareAndSet(id, claim.revision, { ...unsent, state: "unknown", reason: outcome === "timeout" ? UNKNOWN_TIMEOUT : UNKNOWN_DROP }); ops++;
-          await finalizeParentClaim(ctx, parentId, trackingSeq, trackingHash, countOp);
-        } else if (tries > RETRY_MINUTES.length || isPermanentRefusal(words)) {
-          ctx.log.warn("A tracking update email was permanently refused or exhausted retries", { kind: record.kind, tries });
-          const { notifiedDigest: _d, ...stoppedChild } = unsent;
-          await emails(ctx).compareAndSet(id, claim.revision, {
-            ...stoppedChild,
-            state: "stopped",
-            reason: tries > RETRY_MINUTES.length ? "Failed 5 times; not sent" : "Not sent: email sender refused the update",
-          }); ops++;
-          await releaseParentClaim(ctx, parentId, trackingSeq, countOp);
+  const page = await emails(ctx).query({ where: { state: "waiting", nextTry: { lte: iso } }, orderBy: { nextTry: "asc" }, limit: RUN_MAX });
+  if (page.items.length > 0) {
+    const looks = result.reason ? null : await look(ctx);
+    let owner: string | null | undefined;
+    let shippingEnabled: boolean | undefined;
+    let cartSetting: CartMode | undefined;
+    let trackingClaims = 0;
+    const readShipping = async () => {
+      if (shippingEnabled === undefined) shippingEnabled = await shippingOn(ctx);
+      return shippingEnabled;
+    };
+    const readCartMode = async () => {
+      if (cartSetting === undefined) cartSetting = await cartMode(ctx);
+      return cartSetting;
+    };
+    for (const { id, data } of page.items) {
+      const preview = (typeof data === "object" && data !== null ? data : {}) as Partial<EmailRecord>;
+      const previewKind = preview.kind;
+      if (previewKind === "tracking" && trackingClaims >= TRACKING_RUN_MAX) continue;
+      const previewExpired = typeof preview.receivedAt === "string" && !Number.isNaN(Date.parse(preview.receivedAt)) &&
+        now - Date.parse(preview.receivedAt) > GIVE_UP_MS;
+      const maySend = !result.reason && !!sender && !!looks && !previewExpired;
+      if (previewKind === "tracking") {
+        const settingCost = !previewExpired && shippingEnabled === undefined ? 1 : 0;
+        if (!maySend) {
+          if (!canReserve(1 + settingCost + 1)) continue;
         } else {
-          ctx.log.warn("An email could not be handed to the store's email sender; it will be tried again", { kind: record.kind, tries });
-          const { notifiedDigest: _d, ...retryChild } = unsent;
-          await emails(ctx).compareAndSet(id, claim.revision, {
-            ...retryChild, news: record.news, state: "waiting",
-            nextTry: new Date(now + RETRY_MINUTES[tries - 1]! * MINUTE).toISOString(),
-            reason: "Failed, trying again",
-          }); ops++;
-          await releaseParentClaim(ctx, parentId, trackingSeq, countOp);
+          const ownerCost = preview.test && owner === undefined ? 1 : 0;
+          // Reserve room for read(id) + shipping + read(parent) + optional owner + reserve + claim + send + finalize/release (+ NO_SENDER under hard cap).
+          if (!canReserve(1 + settingCost + 1 + ownerCost + 5, 1 + settingCost + 1 + ownerCost + 6)) continue;
         }
+      } else {
+        const settingCost = !previewExpired &&
+          ((previewKind === "shipped" && shippingEnabled === undefined) || (previewKind === "cart" && cartSetting === undefined))
+          ? 1 : 0;
+        if (!maySend) {
+          if (!canReserve(1 + settingCost + 1)) continue;
+        } else {
+          const ownerCost = preview.test && owner === undefined ? 1 : 0;
+          if (!canReserve(1 + settingCost + ownerCost + 3, 1 + settingCost + ownerCost + 4)) continue;
+        }
+      }
+
+      const stored = await emails(ctx).getVersioned(id);
+      const record = stored?.value as EmailRecord | undefined;
+      if (!stored || !record || record.state !== "waiting" || !record.news || !(record.nextTry! <= iso)) continue;
+      const isTracking = record.kind === "tracking";
+      if (isTracking && trackingClaims >= TRACKING_RUN_MAX) continue;
+
+      let reason = await stopped(ctx, record, now, readShipping, readCartMode);
+      if (!reason && (result.reason || !sender || !looks)) continue; // waits for a sender
+
+      let parentId: string | undefined;
+      let trackingSeq = 0;
+      let trackingPair: TrackingPair | undefined;
+      let trackingHash: string | undefined;
+      if (!reason && isTracking) {
+        const tNews = record.news as TrackingNews;
+        trackingSeq = tNews.seq;
+        trackingPair = normalizePair(tNews.carrier, tNews.tracking);
+        trackingHash = await trackingDigest(tNews.orderId, trackingPair);
+        parentId = parentIdOf(tNews.orderId);
+        if (!canReserve(1)) break;
+        let parentStored = await emails(ctx).getVersioned(parentId);
+        let parent = parentStored?.value as EmailRecord | undefined;
+        if (!parentStored || !parent) {
+          reason = "Not sent: no initial shipping confirmation";
+        } else {
+          if (parent.claimedSeq !== undefined && (!parent.claimUntil || Date.parse(parent.claimUntil) <= now)) {
+            if (!canReserve(3)) break;
+            parentStored = await reconcileExpiredClaim(ctx, parentId, parentStored, tNews.orderId, trackingSeq);
+            parent = parentStored?.value as EmailRecord | undefined;
+            if (!parentStored || !parent) continue;
+          }
+          if (trackingSeq < (parent.latestSeq ?? 0)) reason = "Not sent: superseded by a newer tracking update";
+          else if (parent.state !== "sent") reason = "Not sent: the initial shipping confirmation was not sent";
+          else if ((parent.updatesSent ?? 0) >= UPDATE_SEND_CAP) reason = "Not sent: tracking update limit (3) reached";
+          else if (trackingPair.tracking === "" || parentMatchesPair(parent, trackingPair, trackingHash)) reason = "Not sent: tracking did not change";
+          else if (activeInitialClaim(parent, now)) continue;
+          else if (activeUpdateClaim(parent, now) && parent.claimedSeq !== trackingSeq) continue;
+        }
+        if (!reason && parentStored && parent) {
+          const ownerCost = record.test && owner === undefined ? 1 : 0;
+          // Strict pre-mutation / pre-send reservation: never claim or send without guaranteed persistence budget.
+          if (!canReserve(ownerCost + 5, ownerCost + 6)) continue;
+          let to = record.test ? null : tNews.email;
+          if (record.test) {
+            try {
+              if (owner === undefined) owner = await ownerAddress(ctx);
+              to = owner;
+            } catch {
+              ctx.log.warn("Could not look up Administrator address for a test tracking update; leaving queued");
+              continue;
+            }
+            if (!to) {
+              if (!canReserve(1)) break;
+              if ((await emails(ctx).compareAndSet(id, stored.revision, settle(record, { state: "stopped", reason: "Not sent: no Administrator address for a test order", updatedAt: iso }))).applied) {
+                result.skipped++;
+              }
+              continue;
+            }
+            if (!canReserve(5, 6)) continue;
+          }
+          const reserved: EmailRecord = { ...parent, claimedSeq: trackingSeq, claimUntil: new Date(now + CLAIM_WINDOW_MS).toISOString() };
+          const reserve = await emails(ctx).compareAndSet(parentId, parentStored.revision, reserved);
+          if (!reserve.applied) continue;
+          const reservedParent = { value: reserved, revision: reserve.revision };
+          trackingClaims++;
+          const tries = record.tries + 1;
+          const claimed = settle(record, { state: "sent", sentAt: iso, updatedAt: iso, tries, notifiedDigest: trackingHash });
+          delete claimed.reason;
+          delete claimed.notified;
+          const claim = await emails(ctx).compareAndSet(id, stored.revision, claimed);
+          if (!claim.applied) {
+            await releaseParentClaim(ctx, parentId, trackingSeq, reservedParent, canKeepWorkingParent);
+            continue;
+          }
+          let refusal: unknown = null;
+          try {
+            await sender!.send({ to: to!, ...message(record, looks!) });
+          } catch (error) {
+            refusal = error ?? new Error("refused");
+          }
+          if (!refusal) {
+            result.sent++;
+            await finalizeParentClaim(ctx, parentId, trackingSeq, trackingHash, reservedParent, canKeepWorkingParent);
+            continue;
+          }
+          const words = refusal instanceof Error ? refusal.message : String(refusal);
+          const { sentAt: _sentAt, ...unsent } = claimed;
+          const outcome = unknownHandoff(refusal);
+          if (!outcome && missingProvider(refusal)) {
+            await emails(ctx).compareAndSet(id, claim.revision, record);
+            result.reason = "no-sender";
+            await ctx.kv.set(NO_SENDER, true);
+            await releaseParentClaim(ctx, parentId, trackingSeq, reservedParent, canKeepWorkingParent);
+            continue;
+          }
+          result.failed++;
+          if (outcome) {
+            ctx.log.warn("An email's handoff to the store's email sender was not confirmed, so it was not tried again", { kind: record.kind, tries });
+            await emails(ctx).compareAndSet(id, claim.revision, { ...unsent, state: "unknown", reason: outcome === "timeout" ? UNKNOWN_TIMEOUT : UNKNOWN_DROP });
+            await finalizeParentClaim(ctx, parentId, trackingSeq, trackingHash, reservedParent, canKeepWorkingParent);
+          } else if (tries > RETRY_MINUTES.length || isPermanentRefusal(words)) {
+            ctx.log.warn("A tracking update email was permanently refused or exhausted retries", { kind: record.kind, tries });
+            const { notifiedDigest: _d, ...stoppedChild } = unsent;
+            await emails(ctx).compareAndSet(id, claim.revision, {
+              ...stoppedChild,
+              state: "stopped",
+              reason: tries > RETRY_MINUTES.length ? "Failed 5 times; not sent" : "Not sent: email sender refused the update",
+            });
+            await releaseParentClaim(ctx, parentId, trackingSeq, reservedParent, canKeepWorkingParent);
+          } else {
+            ctx.log.warn("An email could not be handed to the store's email sender; it will be tried again", { kind: record.kind, tries });
+            const { notifiedDigest: _d, ...retryChild } = unsent;
+            await emails(ctx).compareAndSet(id, claim.revision, {
+              ...retryChild, news: record.news, state: "waiting",
+              nextTry: new Date(now + RETRY_MINUTES[tries - 1]! * MINUTE).toISOString(),
+              reason: "Failed, trying again",
+            });
+            await releaseParentClaim(ctx, parentId, trackingSeq, reservedParent, canKeepWorkingParent);
+          }
+          continue;
+        }
+      }
+
+      let to = record.test ? null : (record.news as { email: string | null }).email;
+      if (!reason && record.test) {
+        if (owner === undefined) {
+          if (!canReserve(1)) break;
+          try {
+            owner = await ownerAddress(ctx);
+          } catch {
+            ctx.log.warn("Could not look up Administrator address for a test order; leaving queued");
+            continue;
+          }
+        }
+        to = owner;
+        if (!to) reason = "Not sent: no Administrator address for a test order";
+      }
+      if (reason) {
+        if (isTracking) ctx.log.info("Tracking update skipped", { reason });
+        if (!canReserve(1)) break;
+        if ((await emails(ctx).compareAndSet(id, stored.revision, settle(record, { state: "skipped", reason, updatedAt: iso }))).applied) result.skipped++;
         continue;
       }
+      // Strict pre-mutation / pre-send reservation: guarantee claim + send + worst-case status persistence fit within budget.
+      if (!canReserve(3, 4)) break;
+      const tries = record.tries + 1;
+      const extra: Partial<EmailRecord> = record.kind === "shipped"
+        ? { notifiedDigest: await trackingDigest((record.news as ShippedNews).orderId, normalizePair((record.news as ShippedNews).carrier, (record.news as ShippedNews).tracking)) }
+        : {};
+      const claimed = settle(record, { state: "sent", sentAt: iso, updatedAt: iso, tries, ...extra });
+      delete claimed.reason;
+      delete claimed.notified;
+      const claim = await emails(ctx).compareAndSet(id, stored.revision, claimed);
+      if (!claim.applied) continue;
+      let refusal: unknown = null;
+      try {
+        await sender!.send({ to: to!, ...message(record, looks!) });
+      } catch (error) {
+        refusal = error ?? new Error("refused");
+      }
+      if (!refusal) { result.sent++; continue; }
+      const words = refusal instanceof Error ? refusal.message : String(refusal);
+      // The refusal may hold the shopper's address, so only the email's kind is kept and logged.
+      const { sentAt: _sentAt, notifiedDigest: _notifiedDigest, ...unsent } = claimed;
+      let change: EmailRecord;
+      if (record.kind === "cart" && STOPPED.test(words)) {
+        result.skipped++;
+        await emails(ctx).compareAndSet(id, claim.revision, { ...unsent, state: "skipped", reason: "Not sent: the shopper stopped cart emails" });
+        continue;
+      }
+      const outcome = unknownHandoff(refusal);
+      if (!outcome && missingProvider(refusal)) {
+        // No handoff was possible. Restore this claim's original deadline, contents and retry count.
+        // Keep checking the rest of the page for expiry and opt-outs, but don't probe the sender again.
+        await emails(ctx).compareAndSet(id, claim.revision, record);
+        result.reason = "no-sender";
+        await ctx.kv.set(NO_SENDER, true);
+        continue;
+      }
+      result.failed++;
+      if (BLOCKED.test(words)) change = { ...unsent, state: "blocked", reason: "Not sent: cart emails need an SMTP sender" };
+      else if (outcome) {
+        ctx.log.warn("An email's handoff to the store's email sender was not confirmed, so it was not tried again", { kind: record.kind, tries });
+        change = { ...unsent, state: "unknown", reason: outcome === "timeout" ? UNKNOWN_TIMEOUT : UNKNOWN_DROP };
+      } else if (tries > RETRY_MINUTES.length) {
+        ctx.log.warn("An email could not be handed to the store's email sender and was given up on", { kind: record.kind, tries });
+        change = { ...unsent, state: "failed", reason: "Failed 5 times; not sent" };
+      } else {
+        ctx.log.warn("An email could not be handed to the store's email sender; it will be tried again", { kind: record.kind, tries });
+        change = { ...unsent, news: record.news, state: "waiting", nextTry: new Date(now + RETRY_MINUTES[tries - 1]! * MINUTE).toISOString(), reason: "Failed, trying again" };
+      }
+      // Only this run's own claim is turned back; a write that loses a race leaves the content dropped.
+      await emails(ctx).compareAndSet(id, claim.revision, change);
     }
-
-    let to = record.test ? null : (record.news as { email: string | null }).email;
-    if (!reason && record.test) {
-      if (owner === undefined) owner = await ownerAddress(ctx, countOp);
-      to = owner;
-      if (!to) reason = "Not sent: no Administrator address for a test order";
-    }
-    if (reason) {
-      if (isTracking) ctx.log.info("Tracking update skipped", { reason });
-      ops++;
-      if ((await emails(ctx).compareAndSet(id, stored.revision, settle(record, { state: "skipped", reason, updatedAt: iso }))).applied) result.skipped++;
-      continue;
-    }
-    const tries = record.tries + 1;
-    const extra: Partial<EmailRecord> = record.kind === "shipped"
-      ? { notifiedDigest: await trackingDigest((record.news as ShippedNews).orderId, normalizePair((record.news as ShippedNews).carrier, (record.news as ShippedNews).tracking)) }
-      : {};
-    const claimed = settle(record, { state: "sent", sentAt: iso, updatedAt: iso, tries, ...extra });
-    delete claimed.reason;
-    delete claimed.notified;
-    ops++;
-    const claim = await emails(ctx).compareAndSet(id, stored.revision, claimed);
-    if (!claim.applied) continue;
-    let refusal: unknown = null;
-    try {
-      ops++;
-      await sender!.send({ to: to!, ...message(record, looks!) });
-    } catch (error) {
-      refusal = error ?? new Error("refused");
-    }
-    if (!refusal) { result.sent++; continue; }
-    const words = refusal instanceof Error ? refusal.message : String(refusal);
-    // The refusal may hold the shopper's address, so only the email's kind is kept and logged.
-    const { sentAt: _sentAt, notifiedDigest: _notifiedDigest, ...unsent } = claimed;
-    let change: EmailRecord;
-    if (record.kind === "cart" && STOPPED.test(words)) {
-      result.skipped++;
-      ops++;
-      await emails(ctx).compareAndSet(id, claim.revision, { ...unsent, state: "skipped", reason: "Not sent: the shopper stopped cart emails" });
-      continue;
-    }
-    const outcome = unknownHandoff(refusal);
-    if (!outcome && missingProvider(refusal)) {
-      // No handoff was possible. Restore this claim's original deadline, contents and retry count.
-      // Keep checking the rest of the page for expiry and opt-outs, but don't probe the sender again.
-      ops++;
-      await emails(ctx).compareAndSet(id, claim.revision, record);
-      result.reason = "no-sender";
-      ops++;
-      await ctx.kv.set(NO_SENDER, true);
-      continue;
-    }
-    result.failed++;
-    if (BLOCKED.test(words)) change = { ...unsent, state: "blocked", reason: "Not sent: cart emails need an SMTP sender" };
-    else if (outcome) {
-      ctx.log.warn("An email's handoff to the store's email sender was not confirmed, so it was not tried again", { kind: record.kind, tries });
-      change = { ...unsent, state: "unknown", reason: outcome === "timeout" ? UNKNOWN_TIMEOUT : UNKNOWN_DROP };
-    } else if (tries > RETRY_MINUTES.length) {
-      ctx.log.warn("An email could not be handed to the store's email sender and was given up on", { kind: record.kind, tries });
-      change = { ...unsent, state: "failed", reason: "Failed 5 times; not sent" };
-    } else {
-      ctx.log.warn("An email could not be handed to the store's email sender; it will be tried again", { kind: record.kind, tries });
-      change = { ...unsent, news: record.news, state: "waiting", nextTry: new Date(now + RETRY_MINUTES[tries - 1]! * MINUTE).toISOString(), reason: "Failed, trying again" };
-    }
-    // Only this run's own claim is turned back; a write that loses a race leaves the content dropped.
-    ops++;
-    await emails(ctx).compareAndSet(id, claim.revision, change);
   }
+  const pruneBudget = Math.min(BRIDGE_HARD_CAP - ops, Math.max(BRIDGE_TARGET - ops, PRUNE_RESERVE));
+  await prune(ctx, now, pruneBudget);
   return result;
 }
 
-/** Drops log lines older than 90 days, a few each run, so the store keeps no shopper's address for longer. */
-async function prune(ctx: PluginContext, now: number): Promise<number> {
+/** Drops log lines older than 90 days using reserved cleanup capacity plus any remaining run budget. */
+async function prune(ctx: PluginContext, now: number, budget: number): Promise<void> {
+  if (budget < 2) return;
   const cutoff = new Date(now - KEEP_MS).toISOString();
-  const { items } = await emails(ctx).query({ where: { updatedAt: { lt: cutoff } }, orderBy: { updatedAt: "asc" }, limit: PRUNE_MAX });
+  const limit = Math.min(PRUNE_MAX, budget - 1);
+  const { items } = await emails(ctx).query({ where: { updatedAt: { lt: cutoff } }, orderBy: { updatedAt: "asc" }, limit });
   for (const { id } of items) await emails(ctx).delete(id);
-  return 1 + items.length;
 }
 
 export interface SenderState { noSender: boolean; noAddress: boolean }
