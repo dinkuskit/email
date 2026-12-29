@@ -510,6 +510,7 @@ function meterContext(ctx: PluginContext, bump: () => void): PluginContext {
   return {
     ...ctx,
     kv: meterService(ctx.kv, bump),
+    log: meterService(ctx.log, bump),
     storage: { ...ctx.storage, emails: meterService(collection, bump) } as unknown as PluginContext["storage"],
     ...(ctx.email ? { email: meterService(ctx.email, bump) } : {}),
     ...(ctx.media ? { media: meterService(ctx.media, bump) } : {}),
@@ -702,7 +703,7 @@ export async function sendDue(rawCtx: PluginContext, now = Date.now()): Promise<
           if (!canReserve(1 + settingCost + 1)) continue;
         } else {
           const ownerCost = preview.test && owner === undefined ? 1 : 0;
-          // Reserve room for read(id) + shipping + read(parent) + optional owner + reserve + claim + send + finalize/release (+ NO_SENDER under hard cap).
+          // Reserve room for read(id) + shipping + read(parent) + optional owner + reserve + claim + send + finalize/release (+ warning or NO_SENDER under hard cap).
           if (!canReserve(1 + settingCost + 1 + ownerCost + 5, 1 + settingCost + 1 + ownerCost + 6)) continue;
         }
       } else {
@@ -855,12 +856,12 @@ export async function sendDue(rawCtx: PluginContext, now = Date.now()): Promise<
         if (!to) reason = "Not sent: no Administrator address for a test order";
       }
       if (reason) {
+        if (!canReserve(isTracking ? 2 : 1)) break;
         if (isTracking) ctx.log.info("Tracking update skipped", { reason });
-        if (!canReserve(1)) break;
         if ((await emails(ctx).compareAndSet(id, stored.revision, settle(record, { state: "skipped", reason, updatedAt: iso }))).applied) result.skipped++;
         continue;
       }
-      // Strict pre-mutation / pre-send reservation: guarantee claim + send + worst-case status persistence fit within budget.
+      // Claim + send + status write, with room for a refusal warning or NO_SENDER under the hard cap.
       if (!canReserve(3, 4)) break;
       const tries = record.tries + 1;
       const extra: Partial<EmailRecord> = record.kind === "shipped"
