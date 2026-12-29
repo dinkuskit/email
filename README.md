@@ -23,7 +23,7 @@ go to the store’s first administrator and carry a `[Test]` label.
 - **Cart reminders** start off. They require SMTP and include a stop link.
 
 Open **Recent emails** for delivery results and masked addresses.
-See [delivery, retries and privacy](docs/delivery.md) for troubleshooting.
+See [delivery, retries and privacy](https://github.com/dinkuskit/email/blob/main/docs/delivery.md) for troubleshooting.
 
 ## Install from code
 
@@ -42,7 +42,7 @@ emdash({
 
 ## Develop
 
-Use the Node version in [`.nvmrc`](.nvmrc).
+Use the Node version in [`.nvmrc`](https://github.com/dinkuskit/email/blob/main/.nvmrc).
 
 ```sh
 npm ci --ignore-scripts
@@ -50,4 +50,4 @@ npm run typecheck
 npm test
 ```
 
-[Plugin routes](docs/delivery.md#routes) · [Release process](docs/delivery.md#release) · [DinkusKit](https://github.com/dinkuskit)
+[Plugin routes](https://github.com/dinkuskit/email/blob/main/docs/delivery.md#routes) · [Release process](https://github.com/dinkuskit/email/blob/main/docs/delivery.md#release) · [DinkusKit](https://github.com/dinkuskit)
