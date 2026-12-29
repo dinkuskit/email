@@ -33,7 +33,7 @@ const plugin: SandboxedPlugin = {
     "plugin:activate": async (_event, ctx) => {
       await ensureSendTask(ctx, true);
     },
-    // Up to 10 emails handed to the store's sender in one run, which outlasts EmDash's default 5 seconds.
+    // Up to RUN_MAX (10) due items per run within the sandbox bridge budget, outlasting EmDash's default 5 seconds.
     cron: { timeout: SEND_TIMEOUT_MS, handler: async (event, ctx) => {
       if (event.name === SEND_TASK) await sendDue(ctx);
     } },

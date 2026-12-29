@@ -358,14 +358,16 @@ test("a refused hand-over gets its content back for the next try, and the retry 
   assert.equal((await row(ctx, item.id)).news, undefined);
 });
 
-test("one run hands over at most 10 emails, oldest first; the next run sends the rest", async () => {
+test("one run hands over a batch within the bridge budget, oldest first; the next run sends the rest", async () => {
   const ctx = store();
   const items = Array.from({ length: 12 }, () => paid());
   await deliver(ctx, "order.paid", items);
   await run(ctx);
-  assert.equal(ctx.sent.length, 10);
+  assert.equal(ctx.sent.length, 7);
+  assert.deepEqual(ctx.sent.map(email => email.to), items.slice(0, 7).map(item => item.data.email));
   await run(ctx);
   assert.equal(ctx.sent.length, 12);
+  assert.deepEqual(ctx.sent.map(email => email.to), items.map(item => item.data.email));
 });
 
 test("log lines older than 90 days are deleted", async () => {

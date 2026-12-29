@@ -375,6 +375,7 @@ test("bridge call counts stay <= 28 (<= 30 cap) on wants, deliver (batch 4), and
     await deliver(ctx, "order.shipped", [ships[i]], i === 0 ? null : `s${i}`, `s${i + 1}`);
   }
   await run(ctx);
+  await run(ctx);
   for (const s of ships) {
     const p = await row(ctx, s.id);
     await ctx.storage.emails.put(s.id, { ...p, sentAt: new Date(Date.now() - MINUTE).toISOString() });
@@ -465,6 +466,7 @@ test("settled rows drop raw tracking data, equal-seq replay finishes missing chi
   for (let i = 0; i < tenShips.length; i++) {
     await deliver(backlog, "order.shipped", [tenShips[i]], i === 0 ? null : `s${i}`, `s${i + 1}`);
   }
+  await run(backlog);
   await run(backlog);
   for (const s of tenShips) {
     const p = await row(backlog, s.id);
@@ -619,6 +621,7 @@ test("failed Administrator lookups count toward bridge budget on 8 due test trac
   for (let i = 0; i < ships.length; i++) {
     await deliver(ctx, "order.shipped", [ships[i]], i === 0 ? null : `s${i}`, `s${i + 1}`);
   }
+  await run(ctx);
   await run(ctx);
   for (const s of ships) {
     const p = await row(ctx, s.id);
