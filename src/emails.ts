@@ -80,6 +80,8 @@ export const RETRY_MINUTES = [1, 5, 15, 60];
 export const BRIDGE_HARD_CAP = 30;
 /** Target bridge call ceiling per sendDue run, leaving headroom below the 30-call sandbox cap. */
 export const BRIDGE_TARGET = 28;
+/** Calls reserved before admitting sends so every sendDue tick guarantees expired-log pruning progress. */
+export const PRUNE_RESERVE = 2;
 /** Emails handed to the sender in one run; a run is due every minute. */
 export const RUN_MAX = 10;
 /** Tracking update emails handed to the sender in one run, keeping bridge calls <= 28. */
@@ -520,16 +522,18 @@ async function releaseParentClaim(
   ctx: PluginContext,
   parentId: string,
   seq: number,
-  countOp?: () => void,
+  initial?: { value: EmailRecord; revision: string },
   canContinue: () => boolean = () => true,
 ): Promise<void> {
+  if (initial && initial.value.claimedSeq === seq) {
+    const { claimedSeq: _c, claimUntil: _u, ...rest } = initial.value;
+    if ((await emails(ctx).compareAndSet(parentId, initial.revision, rest)).applied) return;
+  }
   for (let attempt = 0; attempt < 2 && canContinue(); attempt++) {
-    countOp?.();
     const stored = await emails(ctx).getVersioned(parentId);
     const parent = stored?.value as EmailRecord | undefined;
     if (!stored || !parent || parent.claimedSeq !== seq) return;
     const { claimedSeq: _c, claimUntil: _u, ...rest } = parent;
-    countOp?.();
     if ((await emails(ctx).compareAndSet(parentId, stored.revision, rest)).applied) return;
   }
 }
@@ -540,14 +544,10 @@ async function finalizeParentClaim(
   parentId: string,
   seq: number,
   sentDigest: string | undefined,
-  countOp?: () => void,
+  initial?: { value: EmailRecord; revision: string },
   canContinue: () => boolean = () => true,
 ): Promise<boolean> {
-  for (let attempt = 0; attempt < 2 && canContinue(); attempt++) {
-    countOp?.();
-    const stored = await emails(ctx).getVersioned(parentId);
-    const parent = stored?.value as EmailRecord | undefined;
-    if (!stored || !parent) return false;
+  const apply = (parent: EmailRecord): EmailRecord => {
     const prevFinal = parent.lastFinalizedSeq ?? 0;
     const next: EmailRecord = { ...parent };
     if (next.claimedSeq === seq) {
@@ -562,8 +562,16 @@ async function finalizeParentClaim(
         delete next.notified;
       }
     }
-    countOp?.();
-    if ((await emails(ctx).compareAndSet(parentId, stored.revision, next)).applied) return true;
+    return next;
+  };
+  if (initial) {
+    if ((await emails(ctx).compareAndSet(parentId, initial.revision, apply(initial.value))).applied) return true;
+  }
+  for (let attempt = 0; attempt < 2 && canContinue(); attempt++) {
+    const stored = await emails(ctx).getVersioned(parentId);
+    const parent = stored?.value as EmailRecord | undefined;
+    if (!stored || !parent) return false;
+    if ((await emails(ctx).compareAndSet(parentId, stored.revision, apply(parent))).applied) return true;
   }
   return false;
 }
@@ -652,9 +660,11 @@ export async function sendDue(rawCtx: PluginContext, now = Date.now()): Promise<
   const result: RunResult = { sent: 0, failed: 0, skipped: 0 };
   let ops = 0;
   const ctx = meterContext(rawCtx, () => { ops += 1; });
+  const sendTarget = BRIDGE_TARGET - PRUNE_RESERVE;
+  const sendHardCap = BRIDGE_HARD_CAP - PRUNE_RESERVE;
   const canReserve = (targetCalls: number, hardCalls = targetCalls) =>
-    ops + targetCalls <= BRIDGE_TARGET && ops + hardCalls <= BRIDGE_HARD_CAP;
-  const canKeepWorkingParent = () => ops + 2 <= BRIDGE_HARD_CAP;
+    ops + targetCalls <= sendTarget && ops + hardCalls <= sendHardCap;
+  const canKeepWorkingParent = () => ops + 2 <= sendHardCap;
 
   const sender = ctx.email;
   await ctx.kv.set(NO_SENDER, !sender);
@@ -693,7 +703,7 @@ export async function sendDue(rawCtx: PluginContext, now = Date.now()): Promise<
         } else {
           const ownerCost = preview.test && owner === undefined ? 1 : 0;
           // Reserve room for read(id) + shipping + read(parent) + optional owner + reserve + claim + send + finalize/release (+ NO_SENDER under hard cap).
-          if (!canReserve(1 + settingCost + 1 + ownerCost + 6, 1 + settingCost + 1 + ownerCost + 7)) continue;
+          if (!canReserve(1 + settingCost + 1 + ownerCost + 5, 1 + settingCost + 1 + ownerCost + 6)) continue;
         }
       } else {
         const settingCost = !previewExpired &&
@@ -748,7 +758,7 @@ export async function sendDue(rawCtx: PluginContext, now = Date.now()): Promise<
         if (!reason && parentStored && parent) {
           const ownerCost = record.test && owner === undefined ? 1 : 0;
           // Strict pre-mutation / pre-send reservation: never claim or send without guaranteed persistence budget.
-          if (!canReserve(ownerCost + 6, ownerCost + 7)) continue;
+          if (!canReserve(ownerCost + 5, ownerCost + 6)) continue;
           let to = record.test ? null : tNews.email;
           if (record.test) {
             try {
@@ -765,10 +775,12 @@ export async function sendDue(rawCtx: PluginContext, now = Date.now()): Promise<
               }
               continue;
             }
-            if (!canReserve(6, 7)) continue;
+            if (!canReserve(5, 6)) continue;
           }
           const reserved: EmailRecord = { ...parent, claimedSeq: trackingSeq, claimUntil: new Date(now + CLAIM_WINDOW_MS).toISOString() };
-          if (!(await emails(ctx).compareAndSet(parentId, parentStored.revision, reserved)).applied) continue;
+          const reserve = await emails(ctx).compareAndSet(parentId, parentStored.revision, reserved);
+          if (!reserve.applied) continue;
+          const reservedParent = { value: reserved, revision: reserve.revision };
           trackingClaims++;
           const tries = record.tries + 1;
           const claimed = settle(record, { state: "sent", sentAt: iso, updatedAt: iso, tries, notifiedDigest: trackingHash });
@@ -776,7 +788,7 @@ export async function sendDue(rawCtx: PluginContext, now = Date.now()): Promise<
           delete claimed.notified;
           const claim = await emails(ctx).compareAndSet(id, stored.revision, claimed);
           if (!claim.applied) {
-            await releaseParentClaim(ctx, parentId, trackingSeq, undefined, canKeepWorkingParent);
+            await releaseParentClaim(ctx, parentId, trackingSeq, reservedParent, canKeepWorkingParent);
             continue;
           }
           let refusal: unknown = null;
@@ -787,7 +799,7 @@ export async function sendDue(rawCtx: PluginContext, now = Date.now()): Promise<
           }
           if (!refusal) {
             result.sent++;
-            await finalizeParentClaim(ctx, parentId, trackingSeq, trackingHash, undefined, canKeepWorkingParent);
+            await finalizeParentClaim(ctx, parentId, trackingSeq, trackingHash, reservedParent, canKeepWorkingParent);
             continue;
           }
           const words = refusal instanceof Error ? refusal.message : String(refusal);
@@ -797,14 +809,14 @@ export async function sendDue(rawCtx: PluginContext, now = Date.now()): Promise<
             await emails(ctx).compareAndSet(id, claim.revision, record);
             result.reason = "no-sender";
             await ctx.kv.set(NO_SENDER, true);
-            await releaseParentClaim(ctx, parentId, trackingSeq, undefined, canKeepWorkingParent);
+            await releaseParentClaim(ctx, parentId, trackingSeq, reservedParent, canKeepWorkingParent);
             continue;
           }
           result.failed++;
           if (outcome) {
             ctx.log.warn("An email's handoff to the store's email sender was not confirmed, so it was not tried again", { kind: record.kind, tries });
             await emails(ctx).compareAndSet(id, claim.revision, { ...unsent, state: "unknown", reason: outcome === "timeout" ? UNKNOWN_TIMEOUT : UNKNOWN_DROP });
-            await finalizeParentClaim(ctx, parentId, trackingSeq, trackingHash, undefined, canKeepWorkingParent);
+            await finalizeParentClaim(ctx, parentId, trackingSeq, trackingHash, reservedParent, canKeepWorkingParent);
           } else if (tries > RETRY_MINUTES.length || isPermanentRefusal(words)) {
             ctx.log.warn("A tracking update email was permanently refused or exhausted retries", { kind: record.kind, tries });
             const { notifiedDigest: _d, ...stoppedChild } = unsent;
@@ -813,7 +825,7 @@ export async function sendDue(rawCtx: PluginContext, now = Date.now()): Promise<
               state: "stopped",
               reason: tries > RETRY_MINUTES.length ? "Failed 5 times; not sent" : "Not sent: email sender refused the update",
             });
-            await releaseParentClaim(ctx, parentId, trackingSeq, undefined, canKeepWorkingParent);
+            await releaseParentClaim(ctx, parentId, trackingSeq, reservedParent, canKeepWorkingParent);
           } else {
             ctx.log.warn("An email could not be handed to the store's email sender; it will be tried again", { kind: record.kind, tries });
             const { notifiedDigest: _d, ...retryChild } = unsent;
@@ -822,7 +834,7 @@ export async function sendDue(rawCtx: PluginContext, now = Date.now()): Promise<
               nextTry: new Date(now + RETRY_MINUTES[tries - 1]! * MINUTE).toISOString(),
               reason: "Failed, trying again",
             });
-            await releaseParentClaim(ctx, parentId, trackingSeq, undefined, canKeepWorkingParent);
+            await releaseParentClaim(ctx, parentId, trackingSeq, reservedParent, canKeepWorkingParent);
           }
           continue;
         }
@@ -900,11 +912,12 @@ export async function sendDue(rawCtx: PluginContext, now = Date.now()): Promise<
       await emails(ctx).compareAndSet(id, claim.revision, change);
     }
   }
-  await prune(ctx, now, BRIDGE_TARGET - ops);
+  const pruneBudget = Math.min(BRIDGE_HARD_CAP - ops, Math.max(BRIDGE_TARGET - ops, PRUNE_RESERVE));
+  await prune(ctx, now, pruneBudget);
   return result;
 }
 
-/** Drops log lines older than 90 days using only leftover invocation budget so due sends are never starved. */
+/** Drops log lines older than 90 days using reserved cleanup capacity plus any remaining run budget. */
 async function prune(ctx: PluginContext, now: number, budget: number): Promise<void> {
   if (budget < 2) return;
   const cutoff = new Date(now - KEEP_MS).toISOString();

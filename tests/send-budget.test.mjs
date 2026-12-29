@@ -185,21 +185,105 @@ test("cartMode is cached once per run across 8 due cart emails", async () => {
   assert.equal(ctx.sent.length, 8);
 });
 
-test("pre-upgrade stored v0.1.0/v0.2.3 rows plus stale rows run cleanly under the 30-call meter", async () => {
+test("sustained recurring cart arrivals with a configured logo never starve 90-day log pruning", async () => {
+  const ctx = store();
+  await ctx.kv.set("state:cart-mode", "all");
+  await ctx.kv.set("state:styling", { logo: "m-logo", colour: "#2f5d3a", footer: "Thanks" });
+
+  // Seed 12 expired (> 90 days) log rows alongside sustained >= 7 due cart reminders every tick.
+  const expiredIds = [];
+  for (let i = 0; i < 12; i++) {
+    const id = `expired-log-${i}:paid`;
+    expiredIds.push(id);
+    const expiredAt = new Date(Date.now() - (95 + i) * DAY_MS).toISOString();
+    await ctx.storage.emails.put(id, {
+      kind: "order",
+      state: "sent",
+      at: expiredAt,
+      receivedAt: expiredAt,
+      updatedAt: expiredAt,
+      sentAt: expiredAt,
+      label: `Order #${800 + i} confirmed`,
+      masked: "e••••@example.test",
+      tries: 1,
+    });
+  }
+
+  let cursor = null;
+  let remainingExpired = expiredIds.length;
+  for (let tick = 0; tick < 6; tick++) {
+    // Deliver 7 brand-new due cart reminders before every tick so due work never empties.
+    const batch = Array.from({ length: 7 }, () => left());
+    const nextCursor = `sustained-${tick + 1}`;
+    await deliver(ctx, "cart.left", batch, cursor, nextCursor);
+    cursor = nextCursor;
+
+    const sentBefore = ctx.sent.length;
+    const counts = await runMetered(ctx, `sustained-tick-${tick}`);
+    assert.ok(counts.total <= BRIDGE_LIMIT, `tick ${tick} used ${counts.total} > ${BRIDGE_LIMIT}`);
+    assert.ok(counts.total <= BRIDGE_TARGET, `tick ${tick} used ${counts.total} > ${BRIDGE_TARGET}`);
+
+    const sentDelta = ctx.sent.length - sentBefore;
+    assert.ok(sentDelta >= 6, `tick ${tick} sent only ${sentDelta} cart reminders`);
+
+    let stillPresent = 0;
+    for (const id of expiredIds) {
+      if (await row(ctx, id)) stillPresent++;
+    }
+    if (remainingExpired > 0) {
+      const prunedThisTick = remainingExpired - stillPresent;
+      assert.ok(prunedThisTick >= 1, `tick ${tick} pruned ${prunedThisTick} expired rows (starved!)`);
+    } else {
+      // Once no expired rows remain, prune spends only 1 query call (5 setup + 1 cart-mode + 6*3 sends + 1 query = 25).
+      assert.ok(counts.total <= 25, `tick ${tick} with no expired rows used ${counts.total} > 25`);
+    }
+    remainingExpired = stillPresent;
+  }
+
+  assert.equal(remainingExpired, 0, "all expired log rows drained despite continuous >= 7/tick cart arrivals");
+  assert.equal(new Set(ctx.sent.map((m) => m.to)).size, ctx.sent.length, "zero duplicate sends across sustained ticks");
+});
+
+test("pre-upgrade stored data compatibility: settings, settled logs, queued reminders, and expired logs", async () => {
   const ctx = store();
   const recentAt = new Date(Date.now() - 60_000).toISOString();
-  const staleAt = new Date(Date.now() - 100 * DAY_MS).toISOString();
+  const oldWaitingAt = new Date(Date.now() - 4 * DAY_MS).toISOString();
+  const expiredAt = new Date(Date.now() - 100 * DAY_MS).toISOString();
   const usd = (minor) => ({ currency: "USD", minor });
+  const preStyling = { logo: "m-logo", colour: "#2f5d3a", footer: "Pre-upgrade footer." };
 
-  await ctx.storage.emails.put("legacy-stale:paid", {
-    kind: "order", state: "sent", at: staleAt, receivedAt: staleAt, updatedAt: staleAt,
-    sentAt: staleAt, label: "Order #900 confirmed", masked: "s••••@example.test", tries: 1,
+  // Seed exact KV keys written by main before this change.
+  await ctx.kv.set("state:shipping-on", true);
+  await ctx.kv.set("state:cart-mode", "ticked");
+  await ctx.kv.set("state:styling", preStyling);
+  await ctx.kv.set("state:no-sender", false);
+  await ctx.kv.set("state:no-address", false);
+  await ctx.kv.set("courier:after:dinkus-commerce:order.paid", "paid-cursor-1");
+  await ctx.kv.set("courier:after:dinkus-commerce:order.shipped", "shipped-cursor-1");
+  await ctx.kv.set("courier:after:dinkus-commerce:cart.left", "cart-cursor-1");
+
+  // 1. Expired (> 90d) pre-upgrade settled log rows across terminal states.
+  await ctx.storage.emails.put("legacy-stale-sent:paid", {
+    kind: "order", state: "sent", at: expiredAt, receivedAt: expiredAt, updatedAt: expiredAt,
+    sentAt: expiredAt, label: "Order #900 confirmed", masked: "s••••@example.test", tries: 1,
   });
+  await ctx.storage.emails.put("legacy-stale-failed:cart", {
+    kind: "cart", state: "failed", at: expiredAt, receivedAt: expiredAt, updatedAt: expiredAt,
+    label: "Cart reminder", masked: "f••••@example.test", tries: 5, reason: "Failed 5 times; not sent",
+  });
+
+  // 2. Recent (< 90d) pre-upgrade settled log rows (including legacy plaintext notified pair).
   await ctx.storage.emails.put("legacy-sent:shipped", {
     kind: "shipped", state: "sent", at: recentAt, receivedAt: recentAt, updatedAt: recentAt,
     sentAt: recentAt, label: "Order #901 shipped", masked: "k••••@example.test", tries: 1,
     notified: { carrier: "usps", tracking: "94000001" },
   });
+  await ctx.storage.emails.put("legacy-skipped:cart", {
+    kind: "cart", state: "skipped", at: recentAt, receivedAt: recentAt, updatedAt: recentAt,
+    label: "Cart reminder", masked: "n••••@example.test", tries: 0, reason: "Not sent: cart emails are off",
+  });
+
+  // 3. Pre-upgrade queued/waiting rows: order, shipped, ticked cart, unticked cart, and expired (> 3d) order.
   await ctx.storage.emails.put("legacy-wait:paid", {
     kind: "order", state: "waiting", at: recentAt, receivedAt: recentAt, updatedAt: recentAt,
     label: "Order #902 confirmed", masked: "j••••@example.test", tries: 0, nextTry: recentAt,
@@ -209,14 +293,97 @@ test("pre-upgrade stored v0.1.0/v0.2.3 rows plus stale rows run cleanly under th
       moreLines: 0, subtotal: usd("2000"), discount: null, shipping: null, tax: null, total: usd("2000"),
     },
   });
+  await ctx.storage.emails.put("legacy-wait:shipped", {
+    kind: "shipped", state: "waiting", at: recentAt, receivedAt: recentAt, updatedAt: recentAt,
+    label: "Order #903 shipped", masked: "r••••@example.test", tries: 0, nextTry: recentAt,
+    news: {
+      orderId: "legacy-903", number: 903, test: false, email: "riley903@example.test", name: "Riley",
+      carrier: "USPS", tracking: "9400 0000 0903", lines: [{ name: "Mug", options: "" }], moreLines: 0,
+    },
+  });
+  const cartLink = "https://store.example.test/cart/c/legacy904?key=secret904";
+  await ctx.storage.emails.put("legacy-wait-ticked:cart", {
+    kind: "cart", state: "waiting", at: recentAt, receivedAt: recentAt, updatedAt: recentAt,
+    label: "Cart reminder", masked: "a••••@example.test", tries: 0, nextTry: recentAt,
+    news: {
+      email: "alex904@example.test", ticked: true, link: cartLink, stopLink: `${cartLink}&stop=1`,
+      lines: [{ name: "Cap", options: "", quantity: 1 }], moreLines: 0,
+    },
+  });
+  const untickedLink = "https://store.example.test/cart/c/legacy905?key=secret905";
+  await ctx.storage.emails.put("legacy-wait-unticked:cart", {
+    kind: "cart", state: "waiting", at: recentAt, receivedAt: recentAt, updatedAt: recentAt,
+    label: "Cart reminder", masked: "b••••@example.test", tries: 0, nextTry: recentAt,
+    news: {
+      email: "blake905@example.test", ticked: false, link: untickedLink, stopLink: `${untickedLink}&stop=1`,
+      lines: [{ name: "Cap", options: "", quantity: 1 }], moreLines: 0,
+    },
+  });
+  await ctx.storage.emails.put("legacy-wait-expired:paid", {
+    kind: "order", state: "waiting", at: oldWaitingAt, receivedAt: oldWaitingAt, updatedAt: oldWaitingAt,
+    label: "Order #906 confirmed", masked: "c••••@example.test", tries: 0, nextTry: oldWaitingAt,
+    news: {
+      orderId: "legacy-906", number: 906, test: false, email: "casey906@example.test", name: "Casey",
+      shipTo: null, lines: [{ name: "Tee", options: "", quantity: 1, unitPrice: usd("2000") }],
+      moreLines: 0, subtotal: usd("2000"), discount: null, shipping: null, tax: null, total: usd("2000"),
+    },
+  });
 
-  const counts = await runMetered(ctx, "pre-upgrade-tick");
-  assert.ok(counts.total <= BRIDGE_TARGET, `pre-upgrade tick used ${counts.total} > ${BRIDGE_TARGET}`);
-  assert.equal(ctx.sent.length, 1);
-  assert.equal(ctx.sent[0].to, "jamie902@example.test");
-  assert.equal((await row(ctx, "legacy-wait:paid")).state, "sent");
+  // Drain across 2 ticks under strict bridge metering.
+  const tick1 = await runMetered(ctx, "pre-upgrade-tick-1");
+  assert.ok(tick1.total <= BRIDGE_TARGET, `pre-upgrade tick 1 used ${tick1.total} > ${BRIDGE_TARGET}`);
+  const tick2 = await runMetered(ctx, "pre-upgrade-tick-2");
+  assert.ok(tick2.total <= BRIDGE_TARGET, `pre-upgrade tick 2 used ${tick2.total} > ${BRIDGE_TARGET}`);
+
+  // Queued order, shipped, and ticked cart sent with pre-upgrade styling and settled without payloads.
+  assert.deepEqual(
+    ctx.sent.map((m) => m.to).sort(),
+    ["alex904@example.test", "jamie902@example.test", "riley903@example.test"],
+  );
+  for (const mail of ctx.sent) {
+    assert.ok(mail.text.includes("Pre-upgrade footer."));
+    assert.ok(mail.html.includes("m-logo"));
+  }
+  const cartMail = ctx.sent.find((m) => m.to === "alex904@example.test");
+  assert.ok(cartMail.text.includes(`${cartLink}&stop=1`));
+  assert.ok(cartMail.html.includes(`${cartLink}&#38;stop=1`));
+
+  for (const id of ["legacy-wait:paid", "legacy-wait:shipped", "legacy-wait-ticked:cart"]) {
+    const settled = await row(ctx, id);
+    assert.equal(settled.state, "sent", `${id} settled as sent`);
+    assert.equal(settled.news, undefined, `${id} dropped pending payload`);
+    assert.equal(JSON.stringify(settled).includes("secret904"), false, `${id} retains no cart link`);
+  }
+  assert.match((await row(ctx, "legacy-wait:shipped")).notifiedDigest, /^[0-9a-f]{64}$/);
+  assert.equal((await row(ctx, "legacy-wait:shipped")).notified, undefined);
+
+  // Unticked cart and > 3-day waiting order settled as skipped with payload dropped.
+  const unticked = await row(ctx, "legacy-wait-unticked:cart");
+  assert.equal(unticked.state, "skipped");
+  assert.equal(unticked.news, undefined);
+  assert.equal(JSON.stringify(unticked).includes("secret905"), false);
+
+  const gaveUp = await row(ctx, "legacy-wait-expired:paid");
+  assert.equal(gaveUp.state, "skipped");
+  assert.equal(gaveUp.news, undefined);
+
+  // Recent settled log rows preserved untouched; expired (> 90d) rows pruned.
   assert.equal((await row(ctx, "legacy-sent:shipped")).state, "sent");
-  assert.equal(await row(ctx, "legacy-stale:paid"), null);
+  assert.equal((await row(ctx, "legacy-skipped:cart")).state, "skipped");
+  assert.equal(await row(ctx, "legacy-stale-sent:paid"), null);
+  assert.equal(await row(ctx, "legacy-stale-failed:cart"), null);
+
+  // Pre-upgrade settings and courier bookmarks remain readable and intact.
+  assert.equal(await ctx.kv.get("state:shipping-on"), true);
+  assert.equal(await ctx.kv.get("state:cart-mode"), "ticked");
+  assert.deepEqual(await ctx.kv.get("state:styling"), preStyling);
+  assert.equal(await ctx.kv.get("courier:after:dinkus-commerce:order.paid"), "paid-cursor-1");
+  assert.equal(await ctx.kv.get("courier:after:dinkus-commerce:order.shipped"), "shipped-cursor-1");
+  assert.equal(await ctx.kv.get("courier:after:dinkus-commerce:cart.left"), "cart-cursor-1");
+
+  // Admin page loads pre-upgrade settings and newly settled rows without schema errors.
+  const adminPage = await plugin.routes.admin.handler(staff({ type: "page_load" }), ctx);
+  assert.ok(adminPage);
 });
 
 test("sibling routes (admin page_load and logo GET) stay well under the 30-call bridge cap", async () => {
