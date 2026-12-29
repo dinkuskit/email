@@ -10,16 +10,16 @@ your own EmDash site. Add your logo, button color and footer in the admin.
 3. Open **Store emails → Email styling** and choose **Email me a sample order**.
    Check the inbox for the administrator who requested it.
 
-The sample checks the sender and design. To receive real order events,
-connect [Commerce](https://github.com/dinkuskit/commerce) 0.9.0 or later
-and run [Courier](https://github.com/dinkuskit/courier#add-it-to-a-store)
-once a minute. Use a TEST order to check that connection. TEST confirmations
-go to the store’s first administrator and carry a `[Test]` label.
+The sample checks the sender and design. Once you connect
+[Commerce](https://github.com/dinkuskit/commerce) 0.9.0 or later and run
+[Courier](https://github.com/dinkuskit/courier#add-it-to-a-store) every minute,
+paid orders trigger receipts automatically. Shipping confirmations start
+enabled. Try a TEST order first. Its confirmations go to the store’s first
+administrator with a `[Test]` label.
 
 ## Choose what shoppers receive
 
-- **Receipts** go out automatically for paid orders.
-- **Shipping confirmations** start enabled. You can switch them off.
+- **Shipping confirmations** can be switched off.
 - **Cart reminders** start off. They require SMTP and include a stop link.
 
 Open **Recent emails** for delivery results and masked addresses.
@@ -27,16 +27,18 @@ See [delivery, retries and privacy](https://github.com/dinkuskit/email/blob/main
 
 ## Install from code
 
-If you manage plugins in your site configuration, use `npm install @dinkuskit/email`
-instead of the Registry installation. Add the default export to your existing
-sandboxed plugins and keep the other entries.
+For a code-based install, run `npm install @dinkuskit/email`. The npm and
+Registry releases can differ. The linked guides follow current source,
+so check your installed version. Add the import and append `email` to the
+site’s existing plugin list. Here `siteOptions` stands for your current
+EmDash configuration.
 
 ```js
 import email from "@dinkuskit/email";
 
 emdash({
-  // Keep your existing site configuration and plugins.
-  sandboxed: [email],
+  ...siteOptions,
+  sandboxed: [...(siteOptions.sandboxed ?? []), email],
 });
 ```
 
