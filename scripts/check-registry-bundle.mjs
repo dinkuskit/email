@@ -3,11 +3,14 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import { resolve } from "node:path";
+import { findForbiddenRegistryCode, findForbiddenSandboxImports } from "./registry-react-policy.mjs";
 
 // Runs the official Registry packaging on this repository's root plugin, so a
 // backend over the 128 KiB per-file cap (RFC 0001) fails the build instead of a
 // later install. bundlePlugin enforces the limit; this reports the headroom.
 const REGISTRY_FILE_LIMIT_BYTES = 128 * 1024;
+const sandbox = findForbiddenSandboxImports("src/plugin.ts");
+if (sandbox.length) throw new Error(`the Store emails plugin is Block Kit only, never React or Kumo:\n${sandbox.join("\n")}`);
 const directory = resolve(".tmp/registry-bundle");
 await rm(directory, { recursive: true, force: true });
 const extracted = resolve(directory, "extracted");
@@ -17,6 +20,8 @@ execFileSync("tar", ["-xf", artifact.tarballPath, "-C", extracted]);
 const backend = await readFile(resolve(extracted, "backend.js"));
 const manifest = JSON.parse(await readFile(resolve(extracted, "manifest.json"), "utf8"));
 if (manifest.id !== "dinkus-email") throw new Error(`unexpected plugin id ${manifest.id}`);
+const bundled = findForbiddenRegistryCode(backend.toString("utf8"));
+if (bundled.length) throw new Error(`the Registry backend.js must not contain React or Kumo (Block Kit only): ${bundled.join(", ")}`);
 // One public route: the email logo the owner picked from Media, for shoppers' mail apps (store-email-styling-20261122).
 // No network host. Four capabilities: email:send hands each email to the store's own sender, users:read finds the
 // Administrator who gets TEST orders' emails, media:read lists Media for the logo and media:bytes:read serves it.
