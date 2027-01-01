@@ -39,6 +39,7 @@ async function runMetered(ctx, tickLabel) {
   const capped = {
     ...ctx,
     kv: metered(ctx.kv, (name) => takeTotal("kv", name)),
+    log: metered(ctx.log, (name) => takeTotal("log", name)),
     storage: { emails: metered(ctx.storage.emails, (name) => takeTotal("storage", name)) },
     ...(ctx.media ? { media: metered(ctx.media, (name) => takeTotal("media", name)) } : {}),
     ...(ctx.users ? { users: metered(ctx.users, (name) => takeTotal("users", name)) } : {}),
@@ -99,11 +100,18 @@ test("repeated SMTP refusals across 12 due emails stay <= 28 calls and reserve p
   const items = Array.from({ length: 12 }, () => paid());
   await deliver(ctx, "order.paid", items, null, "p1");
 
+  // Leave enough cleanup work to spend the remaining budget, including on a refusal tick.
+  const staleAt = new Date(Date.now() - 91 * DAY_MS).toISOString();
+  for (let i = 0; i < 5; i++) {
+    await ctx.storage.emails.put(`expired-${i}:paid`, { state: "sent", kind: "order", updatedAt: staleAt });
+  }
+
   // Every email in tick 0 fails with 451; post-send retry CAS must always fit inside budget.
   for (let i = 0; i < 12; i++) ctx.fail.push("451 temporary failure");
 
   const tick0 = await runMetered(ctx, "refusal-tick-0");
   assert.ok(tick0.total <= BRIDGE_TARGET, `refusal tick 0 used ${tick0.total} > ${BRIDGE_TARGET}`);
+  assert.ok(ctx.storage.emails.rows.size < items.length + 5, "cleanup still makes progress after warnings");
   assert.equal(ctx.sent.length, 0);
 
   let retried = 0;
